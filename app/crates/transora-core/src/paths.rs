@@ -25,6 +25,13 @@ pub fn validate_relative_name(name: &str) -> Result<()> {
     if name.len() > 255 {
         return Err(TransoraError::UnsafePath("文件名过长".into()));
     }
+    // 统一拒绝反斜杠：Windows 把它当分隔符，非 Windows 当普通字符，
+    // 跨平台 manifest 中 `\` 语义有歧义（发送端必须用 `/`）
+    if name.contains('\\') {
+        return Err(TransoraError::UnsafePath(format!(
+            "路径含反斜杠（应使用 /）: {name:?}"
+        )));
+    }
     let p = Path::new(name);
     if p.is_absolute() {
         return Err(TransoraError::UnsafePath(format!("绝对路径被拒绝: {name:?}")));
@@ -191,8 +198,9 @@ mod tests {
         assert!(safe_target_path(&base_path, "../evil").is_err());
         // 合法子目录
         let p = safe_target_path(&base_path, "sub/dir/file.txt").unwrap();
-        assert!(p.starts_with(base.path()));
-        assert!(p.is_file() == false); // 尚未创建
+        // Windows canonicalize 带 \\?\ 前缀，两侧都 canonicalize 后再比较
+        let canon_base = std::fs::canonicalize(base.path()).unwrap();
+        assert!(p.starts_with(&canon_base));
         assert!(p.parent().unwrap().exists());
     }
 

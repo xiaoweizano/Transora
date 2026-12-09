@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Result, TransoraError};
 use crate::paths::safe_target_path;
-use crate::protocol::{Manifest, ManifestFile};
+use crate::protocol::ManifestFile;
 
 /// 接收缓冲区（1 MiB，Spike F 基线下的合理起点；调优列 V1.5）。
 pub const RECV_BUF_SIZE: usize = 1024 * 1024;
@@ -124,6 +124,14 @@ fn part_file_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
+/// 传输任务清单（发送端准备；经 `ProtocolMessage::Manifest` 上线）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TransferManifest {
+    pub protocol_version: u32,
+    pub task_id: String,
+    pub files: Vec<ManifestFile>,
+}
+
 /// 发送端准备：为本地文件列表计算 manifest（SHA-256 + size）。
 ///
 /// 名字取自路径末段（或相对名），发送前在本机完成哈希。
@@ -133,7 +141,7 @@ impl Sender {
     pub fn build_manifest(
         task_id: &str,
         files: &[(PathBuf, String)],
-    ) -> Result<Manifest> {
+    ) -> Result<TransferManifest> {
         let mut out = Vec::with_capacity(files.len());
         for (path, rel_name) in files {
             let meta = std::fs::metadata(path)?;
@@ -146,14 +154,14 @@ impl Sender {
             crate::paths::validate_relative_name(rel_name)?;
             let mut hasher = Sha256::new();
             let mut f = std::fs::File::open(path)?;
-            std::io::copy(&mut hasher, &mut f)?;
+            std::io::copy(&mut f, &mut hasher)?;
             out.push(ManifestFile {
                 name: rel_name.clone(),
                 size: meta.len(),
                 sha256: hex::encode(hasher.finalize()),
             });
         }
-        Ok(Manifest {
+        Ok(TransferManifest {
             protocol_version: crate::PROTOCOL_VERSION,
             task_id: task_id.to_string(),
             files: out,

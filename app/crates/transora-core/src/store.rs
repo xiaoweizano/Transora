@@ -130,11 +130,17 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         assert_eq!(current_version(&conn).unwrap(), 2);
-        // 关键表存在
-        for table in ["devices", "transfers", "transfer_files", "settings", "schema_migrations"] {
-            conn.query_row(&format!("SELECT 1 FROM {table}"), [], |_| Ok(()))
+        // 关键表存在（业务表为空，迁移记录表有 2 行）
+        for table in ["devices", "transfers", "transfer_files", "settings"] {
+            let n: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();
+            assert_eq!(n, 0, "{table} 应为空表");
         }
+        let migrations: i64 = conn
+            .query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(migrations, 2);
     }
 
     #[test]

@@ -94,7 +94,7 @@ impl DeviceIdentity {
         let arr: [u8; 32] = bytes
             .try_into()
             .map_err(|_| TransoraError::Config("身份密钥文件损坏".into()))?;
-        let secret = SecretKey::from_bytes(arr);
+        let secret = SecretKey::from_bytes(&arr);
         let display_name = std::fs::read_to_string(dir.join("identity.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())

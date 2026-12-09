@@ -33,6 +33,9 @@
 2. 应用协议（Transora Transfer Protocol）基于 iroh Endpoint + 自定义 ALPN（`transora/transfer/1`），自行定义 manifest/确认/续传语义（不依赖 iroh-blobs，减少协议面与依赖）。
 3. Relay 采用自托管 iroh-relay（V1.0 起自建；V2 支持企业自托管地域选择）。
 4. 浏览器（V1.1）与 Android（V1.2）评估 iroh wasm / UniFFI 路线，在对应阶段做实测 spike 后再确认。
+   - 浏览器 spike 已启动：iroh wasm 分支确认存在、依赖树可编译至 ring；本机构建被企业 DLP 阻塞
+     （clang 读源文件被替换为加密视图，见 `docs/reports/05_SPIKE_B_BROWSER.md`），CI Linux 环境无此
+     限制，wasm 构建验证已加入 CI（`wasm-browser-spike` job）。
 
 ## 风险与缓解
 

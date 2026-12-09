@@ -45,6 +45,25 @@ jobs:
       - name: 构建（release）
         run: cargo build --workspace --release
 
+  wasm-browser-spike:
+    # Spike B（V1.1 浏览器路线）：iroh wasm 构建验证。
+    # 本机被企业 DLP 阻塞（clang 读取源文件被替换为加密视图），
+    # CI 的 Linux 环境无此限制（docs/reports/05_SPIKE_B_BROWSER.md）。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链（含 wasm target）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Rust 编译缓存
+        uses: swatinem/rust-cache@v2
+      - name: 安装 clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: iroh wasm 构建验证
+        working-directory: poc/browser-wasm
+        run: cargo build --release --target wasm32-unknown-unknown
+
   build-windows-installer:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest

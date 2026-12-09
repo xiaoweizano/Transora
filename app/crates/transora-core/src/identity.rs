@@ -41,7 +41,7 @@ impl DeviceIdentity {
 
     /// 设备 ID（公钥，作为网络端点标识）。
     pub fn device_id(&self) -> iroh::EndpointId {
-        self.secret.public().into()
+        self.secret.public()
     }
 
     pub fn display_name(&self) -> &str {

@@ -117,11 +117,14 @@ pub fn validate_manifest(
         if f.size > max_single_file {
             return Err(TransoraError::ManifestLimit(format!(
                 "单文件超限: {} ({})",
-                f.name,
-                f.size
+                f.name, f.size
             )));
         }
-        if hex::decode(&f.sha256).map_err(|_| TransoraError::Protocol("SHA-256 编码非法".into()))?.len() != 32 {
+        if hex::decode(&f.sha256)
+            .map_err(|_| TransoraError::Protocol("SHA-256 编码非法".into()))?
+            .len()
+            != 32
+        {
             return Err(TransoraError::Protocol(format!(
                 "SHA-256 长度非法: {}",
                 f.sha256

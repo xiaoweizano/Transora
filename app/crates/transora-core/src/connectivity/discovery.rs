@@ -149,11 +149,9 @@ pub fn open_listen_socket() -> Result<UdpSocket> {
         Some(socket2::Protocol::UDP),
     )?;
     sock.set_reuse_address(true)?;
-    sock.bind(&std::net::SocketAddr::from((
-        std::net::Ipv4Addr::UNSPECIFIED,
-        DISCOVERY_PORT,
-    ))
-    .into())?;
+    sock.bind(
+        &std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT)).into(),
+    )?;
     sock.set_read_timeout(Some(Duration::from_secs(1)))?;
     Ok(sock.into())
 }
@@ -169,7 +167,10 @@ pub fn poll_announce(sock: &UdpSocket, now: u64) -> Result<Option<DiscoveredDevi
     let mut buf = vec![0u8; MAX_PACKET_SIZE];
     let (n, src) = match sock.recv_from(&mut buf) {
         Ok(x) => x,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut =>
+        {
             return Ok(None);
         }
         Err(e) => return Err(TransoraError::Io(e)),

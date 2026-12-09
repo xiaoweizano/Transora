@@ -3,12 +3,11 @@
 use rusqlite::Connection;
 
 fn main() {
-    let path = std::env::args().nth(1).expect("用法: list-devices <db路径>");
-    let conn = Connection::open_with_flags(
-        &path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .expect("打开数据库失败");
+    let path = std::env::args()
+        .nth(1)
+        .expect("用法: list-devices <db路径>");
+    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("打开数据库失败");
     let mut stmt = conn
         .prepare("SELECT device_id, display_name, platform, trusted, last_seen_at FROM devices")
         .unwrap();

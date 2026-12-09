@@ -19,6 +19,34 @@ use crate::protocol::ManifestFile;
 /// 接收缓冲区（1 MiB，Spike F 基线下的合理起点；调优列 V1.5）。
 pub const RECV_BUF_SIZE: usize = 1024 * 1024;
 
+/// 磁盘空间预检：接收目录所在盘剩余空间必须容纳任务总大小（扣除续传部分）。
+///
+/// 预留 64 MiB 余量（系统/数据库写入等），不足时返回带明确原因的错误，
+/// 接收端据此拒绝任务（不收一半才失败，避免不可解释的错误）。
+pub fn check_disk_space(base_dir: &Path, required_bytes: u64) -> Result<()> {
+    const RESERVED: u64 = 64 * 1024 * 1024;
+    let available = fs2::available_space(base_dir)?;
+    if available < required_bytes + RESERVED {
+        return Err(TransoraError::Config(format!(
+            "磁盘空间不足：需要 {}，可用 {}（含 64 MiB 系统余量）",
+            human_bytes(required_bytes),
+            human_bytes(available)
+        )));
+    }
+    Ok(())
+}
+
+/// 字节数的人读格式（错误信息用）。
+fn human_bytes(n: u64) -> String {
+    if n >= 1024 * 1024 * 1024 {
+        format!("{:.2} GiB", n as f64 / 1024.0 / 1024.0 / 1024.0)
+    } else if n >= 1024 * 1024 {
+        format!("{:.1} MiB", n as f64 / 1024.0 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
 /// 传输任务状态机（本地展示语义，与 transfers.status 列一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -138,10 +166,7 @@ pub struct TransferManifest {
 pub struct Sender;
 
 impl Sender {
-    pub fn build_manifest(
-        task_id: &str,
-        files: &[(PathBuf, String)],
-    ) -> Result<TransferManifest> {
+    pub fn build_manifest(task_id: &str, files: &[(PathBuf, String)]) -> Result<TransferManifest> {
         let mut out = Vec::with_capacity(files.len());
         for (path, rel_name) in files {
             let meta = std::fs::metadata(path)?;
@@ -244,6 +269,9 @@ mod tests {
         let manifest = Sender::build_manifest("t1", &[(f.clone(), "data.bin".into())]).unwrap();
         assert_eq!(manifest.files.len(), 1);
         assert_eq!(manifest.files[0].size, 7);
-        assert_eq!(manifest.files[0].sha256, hex::encode(Sha256::digest(b"payload")));
+        assert_eq!(
+            manifest.files[0].sha256,
+            hex::encode(Sha256::digest(b"payload"))
+        );
     }
 }

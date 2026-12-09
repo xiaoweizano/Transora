@@ -63,7 +63,10 @@ impl ActivePairing {
     /// 是否仍在有效期且未被冷却锁死。
     pub fn is_active(&self) -> bool {
         Instant::now() < self.expires_at
-            && self.cooldown_until.map(|t| Instant::now() >= t).unwrap_or(true)
+            && self
+                .cooldown_until
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true)
     }
 
     /// 验证一次提交的码。失败递增计数，达到阈值进入冷却。
@@ -87,6 +90,12 @@ impl ActivePairing {
             });
         }
         Ok(())
+    }
+}
+
+impl Default for ActivePairing {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -40,8 +40,8 @@ pub mod app_lib {
         pub manager: Arc<connectivity::ConnectionManager>,
         /// 发现映射：device_id → 最近一次广播的直连地址（IP 取自广播源，端口取自载荷）
         pub discovered: Mutex<HashMap<String, SocketAddr>>,
-        /// 接收确认等待表：request_id → 决定发送端
-        pub pending_requests: Mutex<HashMap<u32, oneshot::Sender<bool>>>,
+        /// 接收确认等待表：request_id → 决定发送端（0=拒绝 1=覆盖接受 2=重命名接受）
+        pub pending_requests: Mutex<HashMap<u32, oneshot::Sender<u8>>>,
         pub next_request_id: AtomicU32,
         /// 活跃发送任务：task_id → 连接句柄（取消用）
         pub active_sends: Mutex<HashMap<String, iroh::endpoint::Connection>>,
@@ -268,11 +268,7 @@ pub mod app_lib {
                         }
                         // 直连地址：广播源 IP + 载荷端口
                         let addr = SocketAddr::new(device.source_ip, device.payload.quic_port);
-                        state
-                            .discovered
-                            .lock()
-                            .unwrap()
-                            .insert(id.clone(), addr);
+                        state.discovered.lock().unwrap().insert(id.clone(), addr);
                         // 入库（upsert，不自动信任）
                         if let Ok(db) = state.db() {
                             let _ = devices::upsert(
@@ -389,17 +385,17 @@ pub mod app_lib {
         let captured = Arc::new(Mutex::new(None::<Arc<TransferManifest>>));
         let captured2 = captured.clone();
         let handle_for_decide = handle.clone();
-        let state_for_decide = state.clone();
+        let _state_for_decide = state.clone();
         let remote_for_decide = remote.clone();
-        let decide = move |manifest: Arc<TransferManifest>, resume: Vec<transora_core::protocol::ResumeFile>| {
-            let state = state_for_decide.clone();
+        let decide = move |ctx: transora_core::connectivity::transfer::IncomingContext| {
             let captured = captured2.clone();
             let handle = handle_for_decide.clone();
             let remote = remote_for_decide.clone();
             Box::pin(async move {
+                let manifest = ctx.manifest.clone();
                 *captured.lock().unwrap() = Some(manifest.clone());
                 let total: u64 = manifest.files.iter().map(|f| f.size).sum();
-                let resumed_bytes: u64 = resume.iter().map(|r| r.offset).sum();
+                let resumed_bytes: u64 = ctx.resume.iter().map(|r| r.offset).sum();
                 tracing::info!(request_id, remote = %remote, task = %manifest.task_id, "收到传输请求，等待用户决定");
                 let _ = handle.emit(
                     "incoming-request",
@@ -412,14 +408,26 @@ pub mod app_lib {
                         })).collect::<Vec<_>>(),
                         "total_bytes": total,
                         "resumed_bytes": resumed_bytes,
+                        "conflicts": ctx.conflicts,
                     }),
                 );
-                // 等待用户决定（60 秒超时默认拒绝）
+                // 等待用户决定（60 秒超时默认拒绝；1=覆盖接受 2=重命名接受 其余=拒绝）
                 let decision = tokio::time::timeout(REQUEST_TIMEOUT, rx).await;
                 tracing::info!(request_id, ?decision, "接收请求决策结果");
-                matches!(decision, Ok(Ok(true)))
+                use transora_core::connectivity::transfer::AcceptPolicy;
+                match decision {
+                    Ok(Ok(1)) => AcceptPolicy::Accept,
+                    Ok(Ok(2)) => AcceptPolicy::RenameNew,
+                    _ => AcceptPolicy::Reject,
+                }
             })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+                as std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = transora_core::connectivity::transfer::AcceptPolicy,
+                            > + Send,
+                    >,
+                >
         };
 
         let result = connectivity::transfer::run_recv(&conn, &receive_dir, decide).await;
@@ -450,8 +458,7 @@ pub mod app_lib {
                         "远端设备",
                         &records,
                     );
-                    let _ =
-                        transfers::finish_task(&db, &outcome.task_id, true, None, "lan_direct");
+                    let _ = transfers::finish_task(&db, &outcome.task_id, true, None, "lan_direct");
                 }
                 let _ = handle.emit(
                     "transfer-done",
@@ -515,8 +522,7 @@ pub mod app_lib {
         send: &mut iroh::endpoint::SendStream,
         value: &T,
     ) -> CoreResult<()> {
-        let body = serde_json::to_vec(value)
-            .map_err(|e| TransoraError::Protocol(e.to_string()))?;
+        let body = serde_json::to_vec(value).map_err(|e| TransoraError::Protocol(e.to_string()))?;
         send.write_all(&(body.len() as u32).to_be_bytes())
             .await
             .map_err(|e| TransoraError::Connection(format!("{e}")))?;
@@ -635,7 +641,9 @@ pub mod app_lib {
             display_name: s.identity.display_name().to_string(),
             platform: pairing::current_platform().to_string(),
         };
-        write_json(&mut send, &req).await.map_err(|e| e.to_string())?;
+        write_json(&mut send, &req)
+            .await
+            .map_err(|e| e.to_string())?;
         let resp: pairing::PairResponse = read_json(&mut recv).await.map_err(|e| e.to_string())?;
         if resp.accepted {
             let db = s.db().map_err(|e| e.to_string())?;
@@ -743,7 +751,11 @@ pub mod app_lib {
             );
         })
         .await;
-        state_for_cleanup.active_sends.lock().unwrap().remove(&task_id);
+        state_for_cleanup
+            .active_sends
+            .lock()
+            .unwrap()
+            .remove(&task_id);
 
         match result {
             Ok(outcome) => {
@@ -782,12 +794,12 @@ pub mod app_lib {
         }
     }
 
-    /// 用户对接收请求的响应。
+    /// 用户对接收请求的响应。`decision`: 0=拒绝 1=覆盖接受 2=重命名接受。
     #[tauri::command]
     fn respond_request(
         state: tauri::State<'_, Arc<AppState>>,
         request_id: u32,
-        accept: bool,
+        decision: u8,
     ) -> Result<(), String> {
         if let Some(tx) = state
             .inner()
@@ -796,7 +808,7 @@ pub mod app_lib {
             .unwrap()
             .remove(&request_id)
         {
-            let _ = tx.send(accept);
+            let _ = tx.send(decision);
             Ok(())
         } else {
             Err("请求不存在或已超时".into())
@@ -809,12 +821,7 @@ pub mod app_lib {
         state: tauri::State<'_, Arc<AppState>>,
         task_id: String,
     ) -> Result<(), String> {
-        let conn = state
-            .inner()
-            .active_sends
-            .lock()
-            .unwrap()
-            .remove(&task_id);
+        let conn = state.inner().active_sends.lock().unwrap().remove(&task_id);
         match conn {
             Some(conn) => {
                 conn.close(0u32.into(), b"cancelled");

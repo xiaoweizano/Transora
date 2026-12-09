@@ -34,7 +34,9 @@ pub fn validate_relative_name(name: &str) -> Result<()> {
     }
     let p = Path::new(name);
     if p.is_absolute() {
-        return Err(TransoraError::UnsafePath(format!("绝对路径被拒绝: {name:?}")));
+        return Err(TransoraError::UnsafePath(format!(
+            "绝对路径被拒绝: {name:?}"
+        )));
     }
     for comp in p.components() {
         match comp {
@@ -43,8 +45,7 @@ pub fn validate_relative_name(name: &str) -> Result<()> {
                     TransoraError::UnsafePath(format!("非 UTF-8 路径组件: {name:?}"))
                 })?;
                 if s.chars().any(|c| {
-                    matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
-                        || c.is_control()
+                    matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\') || c.is_control()
                 }) {
                     return Err(TransoraError::UnsafePath(format!(
                         "路径组件含非法字符: {name:?}"
@@ -77,10 +78,31 @@ fn is_windows_reserved(stem: &str) -> bool {
     let stem = stem.split('.').next().unwrap_or("");
     matches!(
         stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "COM¹" | "COM²" | "COM³"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
     )
 }
 
@@ -103,7 +125,11 @@ pub fn safe_target_path(base: &Path, name: &str) -> Result<PathBuf> {
     for (i, comp) in rel.components().enumerate() {
         let part = match comp {
             Component::Normal(part) => part,
-            _ => return Err(TransoraError::UnsafePath(format!("路径组件不允许: {name:?}"))),
+            _ => {
+                return Err(TransoraError::UnsafePath(format!(
+                    "路径组件不允许: {name:?}"
+                )))
+            }
         };
         cur = cur.join(part);
         let is_last = i == rel.components().count() - 1;
@@ -139,6 +165,36 @@ pub fn effective_name_on_windows(name: &str) -> &str {
     name.trim_end_matches(['.', ' '])
 }
 
+/// 在 base 内为 `name` 寻找一个不冲突的目标路径：存在同名时追加序号
+/// `name (1).ext`、`name (2).ext`…（用户选择"自动重命名"策略时使用）。
+/// 剥离结尾点/空格后判断冲突（Windows 语义）。
+pub fn unique_target_path(base: &Path, name: &str) -> Result<PathBuf> {
+    let first = safe_target_path(base, name)?;
+    if !first.exists() {
+        return Ok(first);
+    }
+    let stem = first
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let ext = first
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let parent = first
+        .parent()
+        .ok_or_else(|| TransoraError::UnsafePath("目标路径无父目录".into()))?
+        .to_path_buf();
+    for n in 1..=999u32 {
+        let candidate = parent.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(TransoraError::Config("重命名序号耗尽（>999）".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,7 +218,9 @@ mod tests {
 
     #[test]
     fn rejects_illegal_chars_and_backslash() {
-        for bad in ["a<b", "a>b", "a:b", "a\\b", "a|b", "a?b", "a*b", "a\x01b", "a\"b"] {
+        for bad in [
+            "a<b", "a>b", "a:b", "a\\b", "a|b", "a?b", "a*b", "a\x01b", "a\"b",
+        ] {
             assert!(validate_relative_name(bad).is_err(), "{bad} 应被拒绝");
         }
     }
@@ -222,5 +280,22 @@ mod tests {
         assert_eq!(effective_name_on_windows("file."), "file");
         assert_eq!(effective_name_on_windows("file   "), "file");
         assert_eq!(effective_name_on_windows("file.txt"), "file.txt");
+    }
+
+    #[test]
+    fn unique_target_path_finds_free_name() {
+        let base = tempfile::tempdir().unwrap();
+        let base_path = base.path().to_path_buf();
+        let p1 = unique_target_path(&base_path, "doc.txt").unwrap();
+        assert!(p1.ends_with("doc.txt"));
+        std::fs::write(&p1, b"old").unwrap();
+        let p2 = unique_target_path(&base_path, "doc.txt").unwrap();
+        assert!(p2.to_string_lossy().contains("doc (1).txt"), "{p2:?}");
+        std::fs::write(&p2, b"old").unwrap();
+        let p3 = unique_target_path(&base_path, "doc.txt").unwrap();
+        assert!(p3.to_string_lossy().contains("doc (2).txt"), "{p3:?}");
+        // 新名字不受影响
+        let other = unique_target_path(&base_path, "other.txt").unwrap();
+        assert!(other.ends_with("other.txt"));
     }
 }

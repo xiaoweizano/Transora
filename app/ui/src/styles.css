@@ -412,6 +412,10 @@ body {
   margin-top: 6px;
 }
 
+.conflict-note {
+  color: #b58a2c;
+}
+
 .resume-note {
   color: var(--tech-blue);
 }

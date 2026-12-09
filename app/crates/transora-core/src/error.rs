@@ -17,10 +17,7 @@ pub enum TransoraError {
 
     /// 完整性校验失败
     #[error("完整性校验失败: 期望 {expected}，实际 {actual}")]
-    IntegrityMismatch {
-        expected: String,
-        actual: String,
-    },
+    IntegrityMismatch { expected: String, actual: String },
 
     /// 本地文件系统错误
     #[error("文件系统错误: {0}")]

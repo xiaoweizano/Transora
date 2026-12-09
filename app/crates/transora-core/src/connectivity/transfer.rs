@@ -17,10 +17,6 @@ use crate::protocol::{
 };
 use crate::transfer::TransferManifest;
 
-/// 接收决策回调：manifest 校验通过后调用一次，返回是否接受。
-/// `false` = 用户拒绝或超时。
-pub type AcceptDecisionFn = dyn FnOnce(Arc<TransferManifest>) -> futures_util_boxed::AcceptFuture;
-
 /// 传输会话进度（按文件粒度；字节级进度由 UI 以文件大小推算）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SessionProgress {
@@ -43,12 +39,35 @@ pub struct TaskOutcome {
     pub reason: Option<String>,
 }
 
+/// 接收决策上下文（传给 UI/策略层）。
+#[derive(Debug, Clone)]
+pub struct IncomingContext {
+    pub manifest: Arc<TransferManifest>,
+    /// 各文件续传 offset（`.part` 实际大小）
+    pub resume: Vec<protocol::ResumeFile>,
+    /// 将被覆盖的已有文件名（用户必须明确确认覆盖）
+    pub conflicts: Vec<String>,
+}
+
+/// 用户对接收请求的决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptPolicy {
+    /// 接受（冲突文件按原覆盖语义写入）
+    Accept,
+    /// 接受，冲突文件自动重命名（`name (1).ext`）
+    RenameNew,
+    /// 拒绝
+    Reject,
+}
+
 /// 简易 boxed future（避免引入 futures 依赖）。
 pub(crate) mod futures_util_boxed {
     use std::future::Future;
     use std::pin::Pin;
 
-    pub type AcceptFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+    use super::AcceptPolicy;
+
+    pub type PolicyFuture = Pin<Box<dyn Future<Output = AcceptPolicy> + Send>>;
 }
 
 /// 发送端：执行一次传输任务（已建立的 iroh 连接）。
@@ -70,16 +89,22 @@ pub async fn run_send(
     // 等待接收方决定（含续传进度）
     let ack = read_msg(&mut recv).await?;
     let resume_map: HashMap<String, u64> = match &ack {
-        ProtocolMessage::Ack { accept: true, resume, .. } => resume
+        ProtocolMessage::Ack {
+            accept: true,
+            resume,
+            ..
+        } => resume
             .iter()
             .filter(|r| r.offset > 0)
             .map(|r| (r.name.clone(), r.offset))
             .collect(),
-        ProtocolMessage::Ack { accept: false, reason, .. } => {
+        ProtocolMessage::Ack {
+            accept: false,
+            reason,
+            ..
+        } => {
             return Err(TransoraError::Rejected {
-                reason: reason
-                    .clone()
-                    .unwrap_or_else(|| "接收方拒绝".into()),
+                reason: reason.clone().unwrap_or_else(|| "接收方拒绝".into()),
             });
         }
         other => return Err(TransoraError::Protocol(format!("期待 Ack, 收到 {other:?}"))),
@@ -157,7 +182,7 @@ pub async fn run_send(
 pub async fn run_recv(
     conn: &iroh::endpoint::Connection,
     base_dir: &std::path::Path,
-    decide: impl FnOnce(Arc<TransferManifest>, Vec<protocol::ResumeFile>) -> futures_util_boxed::AcceptFuture,
+    decide: impl FnOnce(IncomingContext) -> futures_util_boxed::PolicyFuture,
 ) -> Result<(TaskOutcome, Vec<String>)> {
     let (mut send, mut recv) = conn
         .accept_bi()
@@ -225,30 +250,71 @@ pub async fn run_recv(
             })
         })
         .collect();
-    let resume_map: HashMap<String, u64> = resume
+    let resume_map: HashMap<String, u64> =
+        resume.iter().map(|r| (r.name.clone(), r.offset)).collect();
+
+    // 冲突探测：目标文件已存在（排除 .part），覆盖前必须明确确认（02 需求）
+    let conflicts: Vec<String> = files
         .iter()
-        .map(|r| (r.name.clone(), r.offset))
+        .filter(|f| {
+            crate::paths::safe_target_path(base_dir, &f.name)
+                .map(|p| p.exists())
+                .unwrap_or(false)
+        })
+        .map(|f| f.name.clone())
         .collect();
 
-    // 接收决策（UI 弹窗 / 策略）
-    let accepted = decide(manifest.clone(), resume.clone()).await;
-    if !accepted {
+    // 磁盘空间预检：需求 = 总大小 - 续传已收部分
+    let need: u64 = files
+        .iter()
+        .map(|f| {
+            f.size
+                .saturating_sub(resume_map.get(&f.name).copied().unwrap_or(0))
+        })
+        .sum();
+    if let Err(e) = crate::transfer::check_disk_space(base_dir, need) {
         send_msg(
             &mut send,
             &ProtocolMessage::Ack {
                 accept: false,
-                reason: Some("接收方拒绝了本次传输".into()),
+                reason: Some(e.to_string()),
                 resume: Vec::new(),
             },
         )
         .await?;
-        // 等待回执送达后再结束（避免 conn 过早 drop 丢失 Ack）
         let _ = send.finish();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        return Err(TransoraError::Rejected {
-            reason: "用户拒绝".into(),
-        });
+        return Err(e);
     }
+
+    // 接收决策（UI 弹窗 / 策略）
+    let policy = decide(IncomingContext {
+        manifest: manifest.clone(),
+        resume: resume.clone(),
+        conflicts,
+    })
+    .await;
+    let policy = match policy {
+        AcceptPolicy::Accept => None,
+        AcceptPolicy::RenameNew => Some(true),
+        AcceptPolicy::Reject => {
+            send_msg(
+                &mut send,
+                &ProtocolMessage::Ack {
+                    accept: false,
+                    reason: Some("接收方拒绝了本次传输".into()),
+                    resume: Vec::new(),
+                },
+            )
+            .await?;
+            // 等待回执送达后再结束（避免 conn 过早 drop 丢失 Ack）
+            let _ = send.finish();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            return Err(TransoraError::Rejected {
+                reason: "用户拒绝".into(),
+            });
+        }
+    };
     send_msg(
         &mut send,
         &ProtocolMessage::Ack {
@@ -259,11 +325,13 @@ pub async fn run_recv(
     )
     .await?;
 
-    // 逐文件接收：以 FileDone 为分界（续传文件 append）
+    // 逐文件接收：以 FileDone 为分界（续传文件 append；RenameNew 时冲突文件换名）
     let mut received = Vec::with_capacity(files.len());
     for f in &files {
         let skip = resume_map.get(&f.name).copied().unwrap_or(0);
-        match recv_one_file(&mut recv, f, base_dir, skip).await {
+        // 续传中的文件不重命名（.part 与原任务绑定）；仅对"全新且有冲突"的文件重命名
+        let rename = policy.filter(|_| skip == 0);
+        match recv_one_file(&mut recv, f, base_dir, skip, rename).await {
             Ok(path) => received.push(path.display().to_string()),
             Err(e) => {
                 // 失败也必须回执 TaskResult（verified=false），不得悬挂
@@ -318,13 +386,20 @@ fn part_path(base_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 ///
 /// `skip > 0` 时为续传：先把本地 `.part` 的前 skip 字节重新喂入哈希
 /// （磁盘顺序读，Spike D 实测 ~3 GB/s），再以 append 接收后续字节。
+/// `rename = Some(true)` 时冲突目标自动重命名（`name (1).ext`），
+/// 不覆盖已有文件；`None` 时保持原覆盖语义（用户已在弹窗确认）。
 async fn recv_one_file(
     recv: &mut iroh::endpoint::RecvStream,
     f: &ManifestFile,
     base_dir: &std::path::Path,
     skip: u64,
+    rename: Option<bool>,
 ) -> Result<std::path::PathBuf> {
-    let target = crate::paths::safe_target_path(base_dir, &f.name)?;
+    let target = if rename == Some(true) && skip == 0 {
+        crate::paths::unique_target_path(base_dir, &f.name)?
+    } else {
+        crate::paths::safe_target_path(base_dir, &f.name)?
+    };
     let part = target.with_extension({
         let mut s = target
             .extension()
@@ -353,10 +428,7 @@ async fn recv_one_file(
                     .map_err(TransoraError::Io)?;
                 if n == 0 {
                     // .part 比探测时短（并发修改）：进度不可信，放弃续传
-                    return Err(TransoraError::Protocol(format!(
-                        "续传进度失效: {}",
-                        f.name
-                    )));
+                    return Err(TransoraError::Protocol(format!("续传进度失效: {}", f.name)));
                 }
                 hasher.update(&buf[..n]);
                 fed += n as u64;
@@ -370,7 +442,9 @@ async fn recv_one_file(
                 .await
                 .map_err(TransoraError::Io)?
         } else {
-            tokio::fs::File::create(&part).await.map_err(TransoraError::Io)?
+            tokio::fs::File::create(&part)
+                .await
+                .map_err(TransoraError::Io)?
         };
         let mut remaining = f.size - skip;
         let mut buf = vec![0u8; 64 * 1024];
@@ -394,6 +468,7 @@ async fn recv_one_file(
     match write_result {
         Ok(hash) => {
             if hash != f.sha256 {
+                // 数据内容损坏：删除 .part（续传没有意义，必须重收）
                 let _ = tokio::fs::remove_file(&part).await;
                 return Err(TransoraError::IntegrityMismatch {
                     expected: f.sha256.clone(),
@@ -406,17 +481,14 @@ async fn recv_one_file(
             Ok(target)
         }
         Err(e) => {
-            let _ = tokio::fs::remove_file(&part).await;
+            // 网络中断/IO 错误：保留 .part，重试可续传（数据未必损坏）
             Err(e)
         }
     }
 }
 
 /// 发送协议消息。`protocol::encode` 已含 4 字节长度前缀，直接写出。
-async fn send_msg(
-    send: &mut iroh::endpoint::SendStream,
-    msg: &ProtocolMessage,
-) -> Result<()> {
+async fn send_msg(send: &mut iroh::endpoint::SendStream, msg: &ProtocolMessage) -> Result<()> {
     let bytes = protocol::encode(msg)?;
     send.write_all(&bytes)
         .await

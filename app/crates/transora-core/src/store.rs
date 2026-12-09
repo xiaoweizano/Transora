@@ -115,9 +115,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
 
 /// 当前 schema 版本（测试与升级检查用）。
 pub fn current_version(conn: &Connection) -> Result<i64> {
-    conn.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| {
-        r.get(0)
-    })
+    conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    )
     .map_err(crate::error::TransoraError::Db)
 }
 
@@ -171,7 +173,10 @@ pub mod devices {
     /// 删除设备（撤销并清除记录）。
     pub fn remove(conn: &Connection, device_id: &str) -> Result<bool> {
         let n = conn
-            .execute("DELETE FROM devices WHERE device_id = ?1", params![device_id])
+            .execute(
+                "DELETE FROM devices WHERE device_id = ?1",
+                params![device_id],
+            )
             .map_err(crate::error::TransoraError::Db)?;
         Ok(n > 0)
     }
@@ -268,28 +273,35 @@ pub mod transfers {
         error: Option<&crate::error::TransoraError>,
         connection_type: &str,
     ) -> Result<()> {
-        let (status, error_kind, error_message): (&str, Option<String>, Option<String>) = match error
-        {
-            Some(e) => (
-                "failed",
-                Some(kind_of(e).to_string()),
-                Some(e.to_string()),
-            ),
-            None => {
-                if verified {
-                    ("done", None, None)
-                } else {
-                    ("failed", Some("integrity".into()), Some("完整性校验失败".into()))
+        let (status, error_kind, error_message): (&str, Option<String>, Option<String>) =
+            match error {
+                Some(e) => ("failed", Some(kind_of(e).to_string()), Some(e.to_string())),
+                None => {
+                    if verified {
+                        ("done", None, None)
+                    } else {
+                        (
+                            "failed",
+                            Some("integrity".into()),
+                            Some("完整性校验失败".into()),
+                        )
+                    }
                 }
-            }
-        };
+            };
         let tx = conn.unchecked_transaction().map_err(TransoraError::Db)?;
         tx.execute(
             "UPDATE transfers
              SET verified = ?2, status = ?3, error_kind = ?4, error_message = ?5,
                  connection_type = ?6, finished_at = datetime('now')
              WHERE task_id = ?1",
-            params![task_id, verified as i64, status, error_kind, error_message, connection_type],
+            params![
+                task_id,
+                verified as i64,
+                status,
+                error_kind,
+                error_message,
+                connection_type
+            ],
         )
         .map_err(TransoraError::Db)?;
         tx.execute(
@@ -414,7 +426,8 @@ mod tests {
         )
         .unwrap();
         // 删除任务级联删除文件
-        conn.execute("DELETE FROM transfers WHERE task_id='t1'", []).unwrap();
+        conn.execute("DELETE FROM transfers WHERE task_id='t1'", [])
+            .unwrap();
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM transfer_files", [], |r| r.get(0))
             .unwrap();
@@ -456,8 +469,16 @@ mod tests {
     fn transfer_history_lifecycle() {
         let conn = open_in_memory_fresh();
         let files = vec![
-            transfers::FileRecord { name: "a.txt".into(), size: 10, sha256: "aa".repeat(32) },
-            transfers::FileRecord { name: "d/b.bin".into(), size: 20, sha256: "bb".repeat(32) },
+            transfers::FileRecord {
+                name: "a.txt".into(),
+                size: 10,
+                sha256: "aa".repeat(32),
+            },
+            transfers::FileRecord {
+                name: "d/b.bin".into(),
+                size: 20,
+                sha256: "bb".repeat(32),
+            },
         ];
         transfers::record_task(&conn, "t1", "send", "dev-a", "设备甲", &files).unwrap();
 

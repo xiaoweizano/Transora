@@ -7,7 +7,7 @@
 //!   cargo run -p transora-core --example transfer-driver -- <目标device_id> <文件路径>
 use std::time::Duration;
 
-use transora_core::connectivity::{discovery, pairing};
+use transora_core::connectivity::discovery;
 use transora_core::identity::DeviceIdentity;
 
 #[tokio::main(flavor = "multi_thread")]
@@ -39,7 +39,10 @@ async fn main() -> anyhow::Result<()> {
         if let Some(d) = discovery::poll_announce(&lsock, now)? {
             if d.payload.device_id == target_id {
                 let addr = std::net::SocketAddr::new(d.source_ip, d.payload.quic_port);
-                println!("发现目标: {} {} ({})", target_id, addr, d.payload.display_name);
+                println!(
+                    "发现目标: {} {} ({})",
+                    target_id, addr, d.payload.display_name
+                );
                 target_addr = Some(addr);
                 break;
             }
@@ -53,12 +56,17 @@ async fn main() -> anyhow::Result<()> {
     let conn = endpoint.connect(addr, transora_core::TRANSFER_ALPN).await?;
     println!("连接成功 {}ms", t0.elapsed().as_millis());
 
-    let rel = std::path::Path::new(&file).file_name().and_then(|n| n.to_str()).expect("非法文件名").to_string();
+    let rel = std::path::Path::new(&file)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("非法文件名")
+        .to_string();
     let files = vec![(std::path::PathBuf::from(&file), rel)];
-    let result = transora_core::connectivity::transfer::run_send(&conn, "driver-task-1", files, |p| {
-        println!("进度: {} {}/{}", p.file_name, p.done_bytes, p.total_bytes);
-    })
-    .await;
+    let result =
+        transora_core::connectivity::transfer::run_send(&conn, "driver-task-1", files, |p| {
+            println!("进度: {} {}/{}", p.file_name, p.done_bytes, p.total_bytes);
+        })
+        .await;
     match result {
         Ok(outcome) => println!("任务结果: verified={}", outcome.verified),
         Err(e) => println!("任务失败（预期行为之一：对端未在 UI 确认/拒绝）: {e}"),

@@ -25,6 +25,7 @@ interface IncomingRequest {
   files: { name: string; size: number }[];
   total_bytes: number;
   resumed_bytes: number;
+  conflicts: string[];
 }
 
 interface ProgressEvent {
@@ -209,9 +210,9 @@ export default function App() {
     setTimeout(() => setToast(null), 4000);
   };
 
-  const respond = async (accept: boolean) => {
+  const respond = async (decision: number) => {
     if (!incoming) return;
-    await invoke("respond_request", { requestId: incoming.request_id, accept });
+    await invoke("respond_request", { requestId: incoming.request_id, decision });
     setIncoming(null);
   };
 
@@ -439,13 +440,44 @@ export default function App() {
                 接受后将自动续传。
               </p>
             )}
+            {incoming.conflicts.length > 0 && (
+              <p className="muted conflict-note">
+                ⚠ 以下 {incoming.conflicts.length} 个文件已存在，接受将覆盖：
+                <br />
+                {incoming.conflicts.join("、")}
+              </p>
+            )}
             <div className="modal-actions">
-              <button className="btn-primary" onClick={() => respond(true)}>
-                接受
-              </button>
-              <button className="btn-secondary" onClick={() => respond(false)}>
-                拒绝
-              </button>
+              {incoming.conflicts.length > 0 ? (
+                <>
+                  <button
+                    className="btn-primary"
+                    onClick={() => respond(1)}
+                    title="已存在文件将被覆盖"
+                  >
+                    覆盖接受
+                  </button>
+                  <button
+                    className="btn-primary"
+                    onClick={() => respond(2)}
+                    title="保留已有文件，新文件自动重命名"
+                  >
+                    重命名接受
+                  </button>
+                  <button className="btn-secondary" onClick={() => respond(0)}>
+                    拒绝
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button className="btn-primary" onClick={() => respond(1)}>
+                    接受
+                  </button>
+                  <button className="btn-secondary" onClick={() => respond(0)}>
+                    拒绝
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>

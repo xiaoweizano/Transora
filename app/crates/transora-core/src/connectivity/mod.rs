@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{Result, TransoraError};
 use crate::identity::DeviceIdentity;
-use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl};
 use iroh::endpoint::presets;
+use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl};
 
 /// 连接管理器：持有 Endpoint 与发现/配对状态。
 ///
@@ -69,11 +69,11 @@ impl ConnectionManager {
     }
 
     /// 处理远端配对请求（验证码），成功时返回 true。
-    pub fn handle_pairing_request(
-        &self,
-        req: &pairing::PairRequest,
-    ) -> pairing::PairResponse {
-        self.pairing.lock().unwrap().handle_request(req, &self.identity)
+    pub fn handle_pairing_request(&self, req: &pairing::PairRequest) -> pairing::PairResponse {
+        self.pairing
+            .lock()
+            .unwrap()
+            .handle_request(req, &self.identity)
     }
 
     /// 配对完成，清理会话（一次性）。

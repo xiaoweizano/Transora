@@ -17,6 +17,7 @@ rusqlite.workspace = true
 tracing.workspace = true
 rand.workspace = true
 socket2 = "0.5"
+fs2 = "0.4"
 
 [dev-dependencies]
 anyhow = "1"

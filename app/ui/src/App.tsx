@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useRef, useState } from "react";
 
 interface IdentityInfo {
@@ -81,7 +82,13 @@ export default function App() {
   const [relayUrl, setRelayUrl] = useState<string>("");
   const [discoveryOn, setDiscoveryOn] = useState<boolean>(true);
   const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [closeToTray, setCloseToTray] = useState<boolean>(true);
+  const [dragging, setDragging] = useState<boolean>(false);
   const unlisteners = useRef<UnlistenFn[]>([]);
+  const selectedTargetRef = useRef<string>("");
+  useEffect(() => {
+    selectedTargetRef.current = selectedTarget;
+  }, [selectedTarget]);
 
   const refreshDevices = () =>
     invoke<Device[]>("list_devices").then(setDevices).catch(() => {});
@@ -91,12 +98,39 @@ export default function App() {
   useEffect(() => {
     invoke<IdentityInfo>("get_identity").then(setIdentity).catch(() => {});
     invoke<string>("get_receive_dir").then(setReceiveDir).catch(() => {});
-    invoke<string>("get_relay_url")
-      .then((v) => setRelayUrl(v ?? ""))
+    invoke<{ relay_url: string; discovery_enabled: boolean; close_to_tray: boolean }>(
+      "get_settings"
+    )
+      .then((cfg) => {
+        setRelayUrl(cfg.relay_url ?? "");
+        setDiscoveryOn(cfg.discovery_enabled);
+        setCloseToTray(cfg.close_to_tray);
+      })
       .catch(() => {});
     refreshDevices();
     refreshHistory();
 
+    // 拖放发送：拖入文件到窗口 → 直接向当前选中设备发送
+    const dragUnlisten = getCurrentWebviewWindow().onDragDropEvent((event) => {
+      if (event.payload.type === "over") {
+        setDragging(true);
+      } else if (event.payload.type === "drop") {
+        setDragging(false);
+        const paths = event.payload.paths;
+        if (paths.length === 0) return;
+        if (!selectedTargetRef.current) {
+          setToast({ ok: false, text: "请先在设备列表选择目标设备，再拖放文件" });
+          setTimeout(() => setToast(null), 6000);
+          return;
+        }
+        invoke("send_files", { deviceId: selectedTargetRef.current, paths }).catch((e) => {
+          setToast({ ok: false, text: `发送失败：${String(e)}` });
+          setTimeout(() => setToast(null), 6000);
+        });
+      } else {
+        setDragging(false);
+      }
+    });
     const regs = [
       listen<Device>("device-discovered", () => refreshDevices()),
       listen<Device>("device-paired", () => refreshDevices()),
@@ -117,6 +151,7 @@ export default function App() {
     Promise.all(regs).then((un) => {
       unlisteners.current = un;
     });
+    dragUnlisten.then((un) => unlisteners.current.push(un)).catch(() => {});
     return () => unlisteners.current.forEach((u) => u());
   }, []);
 
@@ -397,6 +432,19 @@ export default function App() {
                 </button>
               </div>
               <div className="setting-row">
+                <span>关闭窗口时驻留托盘</span>
+                <button
+                  className="btn-small"
+                  onClick={async () => {
+                    const next = !closeToTray;
+                    await invoke("set_close_to_tray", { enabled: next });
+                    setCloseToTray(next);
+                  }}
+                >
+                  {closeToTray ? "已开启 · 点击关闭" : "已关闭 · 点击开启"}
+                </button>
+              </div>
+              <div className="setting-row">
                 <span>加密中继（Relay）</span>
                 <div className="setting-inline">
                   <input
@@ -482,6 +530,8 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {dragging && <div className="drag-overlay">松开鼠标发送到当前选中设备</div>}
 
       <footer className="footer">
         <span className="muted">接收目录：{receiveDir || "…"}</span>

@@ -426,3 +426,19 @@ body {
     animation: none !important;
   }
 }
+
+/* 拖放悬浮提示 */
+.drag-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(47, 111, 237, 0.12);
+  border: 3px dashed var(--tech-blue);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--navy);
+  z-index: 90;
+  pointer-events: none;
+}

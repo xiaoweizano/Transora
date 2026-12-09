@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(512);
-    let size = mib * 1024 * 1024;
+    let _size = mib * 1024 * 1024; // 预留：未来按字节数校验
 
     // 生成随机测试文件
     let src_dir = tempfile::tempdir()?;
@@ -67,7 +67,11 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // 发送端
-    let addrs: Vec<TransportAddr> = receiver.addr().ip_addrs().map(|a| TransportAddr::Ip(*a)).collect();
+    let addrs: Vec<TransportAddr> = receiver
+        .addr()
+        .ip_addrs()
+        .map(|a| TransportAddr::Ip(*a))
+        .collect();
     let addr = EndpointAddr::from_parts(receiver.id(), addrs);
     let t0 = Instant::now();
     let conn = dialer.connect(addr, TRANSFER_ALPN).await?;

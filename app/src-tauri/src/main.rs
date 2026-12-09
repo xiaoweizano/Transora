@@ -49,6 +49,8 @@ pub mod app_lib {
         pub send_paths: Mutex<HashMap<String, Vec<String>>>,
         /// 发现开关缓存（避免每秒读库）
         pub discovery_enabled: std::sync::atomic::AtomicBool,
+        /// 关闭窗口时驻留托盘（06 规范，默认开启，可配置）
+        pub close_to_tray: std::sync::atomic::AtomicBool,
     }
 
     impl AppState {
@@ -92,7 +94,19 @@ pub mod app_lib {
             )
             .init();
 
-        tauri::Builder::default()
+        // single-instance：第二实例启动时聚焦已有窗口（便携/测试模式除外）
+        let mut builder = tauri::Builder::default();
+        if std::env::var("TRANSORA_DATA_DIR").is_err() {
+            builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
+            }));
+        }
+
+        builder
             .plugin(tauri_plugin_dialog::init())
             .plugin(tauri_plugin_fs::init())
             .plugin(tauri_plugin_clipboard_manager::init())
@@ -138,8 +152,45 @@ pub mod app_lib {
                     .ok()
                     .map(|v| v != "false")
                     .unwrap_or(true);
+                // 关闭窗口时最小化到托盘（06 规范：默认可配置托盘驻留）
+                let close_to_tray = db
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'close_to_tray'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                    .map(|v| v != "false")
+                    .unwrap_or(true);
                 drop(db);
                 let _ = allow_list; // 会话准入列表（自动接收策略 V1.0 暂未启用，弹出确认）
+
+                // 托盘：显示主窗口 / 退出（退出行为明确，不隐式杀进程）
+                {
+                    use tauri::menu::{Menu, MenuItem};
+                    use tauri::tray::TrayIconBuilder;
+                    let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+                    let quit = MenuItem::with_id(app, "quit", "退出 Transora", true, None::<&str>)?;
+                    let menu = Menu::with_items(app, &[&show, &quit])?;
+                    let mut tray = TrayIconBuilder::with_id("main-tray")
+                        .menu(&menu)
+                        .tooltip("Transora — Files Move Freely.")
+                        .on_menu_event(|app, event| match event.id.as_ref() {
+                            "show" => {
+                                if let Some(w) = app.get_webview_window("main") {
+                                    let _ = w.show();
+                                    let _ = w.unminimize();
+                                    let _ = w.set_focus();
+                                }
+                            }
+                            "quit" => app.exit(0),
+                            _ => {}
+                        });
+                    if let Some(icon) = app.default_window_icon() {
+                        tray = tray.icon(icon.clone());
+                    }
+                    tray.build(app)?;
+                }
 
                 let port = local_quic_port(manager.endpoint());
                 let state = Arc::new(AppState {
@@ -153,8 +204,25 @@ pub mod app_lib {
                     active_sends: Mutex::new(HashMap::new()),
                     send_paths: Mutex::new(HashMap::new()),
                     discovery_enabled: std::sync::atomic::AtomicBool::new(discovery_enabled),
+                    close_to_tray: std::sync::atomic::AtomicBool::new(close_to_tray),
                 });
                 app.manage(state.clone());
+                // 关闭窗口拦截：托盘驻留时仅隐藏（可在设置中关闭该行为）
+                if let Some(win) = app.get_webview_window("main") {
+                    let state_for_close = state.clone();
+                    let win_hide = win.clone();
+                    win.on_window_event(move |event| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                            if state_for_close
+                                .close_to_tray
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                api.prevent_close();
+                                let _ = win_hide.hide();
+                            }
+                        }
+                    });
+                }
 
                 // 后台：发现循环（广播 + 监听）
                 tauri::async_runtime::spawn(discovery_loop(handle.clone(), state.clone(), port));
@@ -187,7 +255,9 @@ pub mod app_lib {
                 get_retry_paths,
                 set_relay_url,
                 get_relay_url,
+                get_settings,
                 set_discovery_enabled,
+                set_close_to_tray,
             ])
             .run(tauri::generate_context!())
             .expect("Transora 启动失败");
@@ -872,6 +942,27 @@ pub mod app_lib {
         .map_err(|_| String::new())
     }
 
+    /// 聚合读取设置（UI 初始化）。
+    #[tauri::command]
+    fn get_settings(state: tauri::State<'_, Arc<AppState>>) -> serde_json::Value {
+        let s = state.inner();
+        let read = |key: &str| -> Option<String> {
+            s.db()
+                .ok()?
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    rusqlite::params![key],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+        };
+        serde_json::json!({
+            "relay_url": read("relay_url").unwrap_or_default(),
+            "discovery_enabled": read("discovery_enabled").map(|v| v != "false").unwrap_or(true),
+            "close_to_tray": read("close_to_tray").map(|v| v != "false").unwrap_or(true),
+        })
+    }
+
     /// 开关局域网发现（立即生效，无需重启）。
     #[tauri::command]
     fn set_discovery_enabled(
@@ -888,6 +979,26 @@ pub mod app_lib {
         state
             .inner()
             .discovery_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 关闭窗口时是否驻留托盘（立即生效；false 时关闭窗口即退出）。
+    #[tauri::command]
+    fn set_close_to_tray(
+        state: tauri::State<'_, Arc<AppState>>,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        db.execute(
+            "INSERT INTO settings (key, value) VALUES ('close_to_tray', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![enabled.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+        state
+            .inner()
+            .close_to_tray
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }

@@ -49,3 +49,30 @@ pub enum TransoraError {
 }
 
 pub type Result<T> = std::result::Result<T, TransoraError>;
+
+impl TransoraError {
+    /// 错误种类（用于日志与历史记录）。
+    ///
+    /// 05 安全约束：默认日志不得包含文件名/路径/内容。`Display` 可能含
+    /// 文件名（用于本地 UI 展示），因此**日志一律输出 kind**，完整消息
+    /// 仅进本地 UI/本地数据库（用户持有，不上传）。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            TransoraError::UnsafePath(_) => "unsafe_path",
+            TransoraError::ManifestLimit(_) => "manifest_limit",
+            TransoraError::IntegrityMismatch { .. } => "integrity",
+            TransoraError::Io(_) => "io",
+            TransoraError::Db(_) => "db",
+            TransoraError::Protocol(_) => "protocol",
+            TransoraError::Connection(_) => "connection",
+            TransoraError::Rejected { .. } => "rejected",
+            TransoraError::Config(_) => "config",
+            TransoraError::Cancelled => "cancelled",
+        }
+    }
+
+    /// 用户可读消息（含具体细节，供 UI 与本地库；**不得写入日志**）。
+    pub fn user_message(&self) -> String {
+        self.to_string()
+    }
+}

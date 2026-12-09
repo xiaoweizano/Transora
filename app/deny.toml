@@ -1,0 +1,39 @@
+# cargo-deny 配置：许可证与依赖合规（07 工程要求 / 09 发布门槛）
+#
+# 运行：cargo deny check（在 app/ 目录）
+# 目标：全部依赖许可证与 Apache-2.0 兼容；已知问题显式记录而非静默忽略。
+
+[advisories]
+version = 2
+# chrono 0.4.45 被 RustSec 标记 unmaintained（RUSTSEC-2026-0543，无漏洞、无修复版本），
+# 来源为 iroh → netwatch/portmapper 传递依赖。升级 iroh 时复查。
+ignore = ["RUSTSEC-2026-0543"]
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "CC0-1.0",
+    "MPL-2.0",
+    "OpenSSL",
+    "NCSA",
+    "0BSD",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

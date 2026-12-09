@@ -42,6 +42,12 @@ jobs:
       - name: 运行全部测试
         run: cargo test --workspace
 
+      - name: 许可证与依赖合规（cargo-deny）
+        uses: taiki-e/install-action@cargo-deny
+      - name: cargo deny check
+        working-directory: app
+        run: cargo deny check
+
       - name: 构建（release）
         run: cargo build --workspace --release
 

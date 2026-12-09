@@ -160,6 +160,83 @@ pub struct TransferManifest {
     pub files: Vec<ManifestFile>,
 }
 
+/// 把用户选择的路径（文件或文件夹）展开为发送清单。
+///
+/// - 文件：相对名 = 文件名；
+/// - 文件夹：递归展开，相对名 = `文件夹名/子路径/文件名`（保留目录结构），
+///   符号链接一律跳过（防逃逸与循环）；空目录忽略；
+/// - 每个相对名都经 `validate_relative_name` 校验；总数不超过
+///   `protocol::MAX_FILES_PER_TASK`。
+pub fn expand_send_paths(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
+    let mut out: Vec<(PathBuf, String)> = Vec::new();
+    for p in paths {
+        let meta = std::fs::metadata(p)?;
+        if meta.is_file() {
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| TransoraError::UnsafePath(format!("非 UTF-8 文件名: {p:?}")))?
+                .to_string();
+            crate::paths::validate_relative_name(&name)?;
+            out.push((p.clone(), name));
+        } else if meta.is_dir() {
+            let root_name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| TransoraError::UnsafePath(format!("非 UTF-8 目录名: {p:?}")))?
+                .to_string();
+            crate::paths::validate_relative_name(&root_name)?;
+            collect_dir(p, &root_name, &mut out)?;
+        } else {
+            // 符号链接等特殊文件：直接拒绝（不跟随）
+            return Err(TransoraError::UnsafePath(format!(
+                "不支持的文件类型（符号链接/设备）: {p:?}"
+            )));
+        }
+        if out.len() > crate::protocol::MAX_FILES_PER_TASK {
+            return Err(TransoraError::ManifestLimit(format!(
+                "待发送文件数超过上限 {}",
+                crate::protocol::MAX_FILES_PER_TASK
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn collect_dir(dir: &Path, rel_prefix: &str, out: &mut Vec<(PathBuf, String)>) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        // 用 symlink_metadata 判断：链接一律跳过（不跟随，防逃逸）
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            tracing::debug!("跳过符号链接（不跟随）");
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .to_str()
+            .ok_or_else(|| TransoraError::UnsafePath(format!("非 UTF-8 文件名: {path:?}")))?
+            .to_string();
+        crate::paths::validate_relative_name(&name)?;
+        let rel = format!("{rel_prefix}/{name}");
+        if meta.is_dir() {
+            collect_dir(&path, &rel, out)?;
+        } else if meta.is_file() {
+            out.push((path, rel));
+            if out.len() > crate::protocol::MAX_FILES_PER_TASK {
+                return Err(TransoraError::ManifestLimit(format!(
+                    "待发送文件数超过上限 {}",
+                    crate::protocol::MAX_FILES_PER_TASK
+                )));
+            }
+        }
+        // 其他类型（socket 等）跳过
+    }
+    Ok(())
+}
+
 /// 发送端准备：为本地文件列表计算 manifest（SHA-256 + size）。
 ///
 /// 名字取自路径末段（或相对名），发送前在本机完成哈希。
@@ -273,5 +350,56 @@ mod tests {
             manifest.files[0].sha256,
             hex::encode(Sha256::digest(b"payload"))
         );
+    }
+
+    #[test]
+    fn expand_handles_files_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"b").unwrap();
+        std::fs::write(root.join("sub/deep/c.bin"), b"c").unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+
+        let single = dir.path().join("solo.txt");
+        std::fs::write(&single, b"s").unwrap();
+
+        let expanded = expand_send_paths(&[single.clone(), root.clone()]).unwrap();
+        let names: Vec<&str> = expanded.iter().map(|(_, n)| n.as_str()).collect();
+        assert!(names.contains(&"solo.txt"));
+        assert!(names.contains(&"proj/a.txt"));
+        assert!(names.contains(&"proj/sub/b.txt"));
+        assert!(names.contains(&"proj/sub/deep/c.bin"));
+        // 空目录不产生条目
+        assert_eq!(names.len(), 4);
+        // 顺序稳定（目录内按名排序）
+        let proj_names: Vec<&str> = names
+            .iter()
+            .filter(|n| n.starts_with("proj/"))
+            .copied()
+            .collect();
+        assert_eq!(
+            proj_names,
+            vec!["proj/a.txt", "proj/sub/b.txt", "proj/sub/deep/c.bin"]
+        );
+    }
+
+    #[test]
+    fn expand_rejects_symlink_top_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, b"x").unwrap();
+        let link = dir.path().join("link.txt");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&real, &link).is_ok();
+        #[cfg(not(unix))]
+        let created = std::os::windows::fs::symlink_file(&real, &link).is_ok();
+        if created {
+            assert!(
+                expand_send_paths(&[link]).is_err(),
+                "顶层符号链接必须被拒绝"
+            );
+        }
     }
 }

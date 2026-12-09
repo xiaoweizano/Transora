@@ -518,6 +518,7 @@ pub mod app_lib {
                             name: f.name.clone(),
                             size: f.size,
                             sha256: f.sha256.clone(),
+                            source_path: None,
                         })
                         .collect();
                     let _ = transfers::record_task(
@@ -540,7 +541,7 @@ pub mod app_lib {
                 );
             }
             Err(e) => {
-                tracing::info!(remote = %remote, error = %e, "传输失败或被拒绝");
+                tracing::info!(remote = %remote, error_kind = %e.kind(), "传输失败或被拒绝");
                 // 有 manifest 时也要记录失败历史
                 if let Some(m) = captured.lock().unwrap().as_ref() {
                     if let Ok(db) = state.db() {
@@ -551,6 +552,7 @@ pub mod app_lib {
                                 name: f.name.clone(),
                                 size: f.size,
                                 sha256: f.sha256.clone(),
+                                source_path: None,
                             })
                             .collect();
                         let _ = transfers::record_task(
@@ -756,18 +758,10 @@ pub mod app_lib {
                     .unwrap_or(0)
             )
         });
-        let files: Vec<(PathBuf, String)> = paths
-            .iter()
-            .map(|p| {
-                let pb = PathBuf::from(p);
-                let name = pb
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unnamed")
-                    .to_string();
-                (pb, name)
-            })
-            .collect();
+        // 文件或文件夹：文件夹递归展开（保留目录结构，跳过符号链接）
+        let input: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let files: Vec<(PathBuf, String)> =
+            transora_core::transfer::expand_send_paths(&input).map_err(|e| e.to_string())?;
 
         // 预建历史记录（发送前；SHA-256 在会话内完成）
         {
@@ -780,6 +774,7 @@ pub mod app_lib {
                         name: name.clone(),
                         size,
                         sha256: String::new(),
+                        source_path: Some(p.display().to_string()),
                     }
                 })
                 .collect();
@@ -907,14 +902,21 @@ pub mod app_lib {
         state: tauri::State<'_, Arc<AppState>>,
         task_id: String,
     ) -> Result<Vec<String>, String> {
-        state
-            .inner()
-            .send_paths
+        let s = state.inner();
+        // 跨会话：从数据库读源路径；回退内存（旧任务）
+        if let Ok(db) = s.db() {
+            if let Ok(paths) = transfers::retry_paths(&db, &task_id) {
+                if !paths.is_empty() {
+                    return Ok(paths);
+                }
+            }
+        }
+        s.send_paths
             .lock()
             .unwrap()
             .get(&task_id)
             .cloned()
-            .ok_or_else(|| "重试信息已过期（仅限本次会话内）".into())
+            .ok_or_else(|| "没有可用的重试路径（文件可能已被移动）".into())
     }
 
     /// 修改 Relay 地址（写入 settings；重启生效）。空字符串 = 禁用 Relay（仅局域网）。

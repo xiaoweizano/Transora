@@ -71,6 +71,15 @@ const MIGRATIONS: &[Migration] = &[
             );
         "#,
     },
+    Migration {
+        version: 3,
+        name: "发送路径（跨会话重试）",
+        // 发送任务记录源文件绝对路径，用于重试/续传（仅写入 send 方向；
+        // 本地库由用户持有，符合 05 隐私边界：不写入日志、不上传）
+        sql: r#"
+            ALTER TABLE transfer_files ADD COLUMN source_path TEXT;
+        "#,
+    },
 ];
 
 /// 打开数据库并应用迁移。
@@ -235,6 +244,8 @@ pub mod transfers {
         pub name: String,
         pub size: u64,
         pub sha256: String,
+        /// 发送方向：源文件绝对路径（重试/续传用；接收方向为 None）
+        pub source_path: Option<String>,
     }
 
     /// 任务开始时插入记录（status=active）。
@@ -256,9 +267,9 @@ pub mod transfers {
         .map_err(TransoraError::Db)?;
         for (i, f) in files.iter().enumerate() {
             conn.execute(
-                "INSERT INTO transfer_files (task_id, file_index, name, size, sha256, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'active')",
-                params![task_id, i as i64, f.name, f.size as i64, f.sha256],
+                "INSERT INTO transfer_files (task_id, file_index, name, size, sha256, status, source_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6)",
+                params![task_id, i as i64, f.name, f.size as i64, f.sha256, f.source_path],
             )
             .map_err(TransoraError::Db)?;
         }
@@ -275,7 +286,7 @@ pub mod transfers {
     ) -> Result<()> {
         let (status, error_kind, error_message): (&str, Option<String>, Option<String>) =
             match error {
-                Some(e) => ("failed", Some(kind_of(e).to_string()), Some(e.to_string())),
+                Some(e) => ("failed", Some(e.kind().to_string()), Some(e.to_string())),
                 None => {
                     if verified {
                         ("done", None, None)
@@ -346,19 +357,22 @@ pub mod transfers {
         Ok(out)
     }
 
-    fn kind_of(e: &crate::error::TransoraError) -> &'static str {
-        match e {
-            TransoraError::UnsafePath(_) => "unsafe_path",
-            TransoraError::ManifestLimit(_) => "manifest_limit",
-            TransoraError::IntegrityMismatch { .. } => "integrity",
-            TransoraError::Io(_) => "io",
-            TransoraError::Db(_) => "db",
-            TransoraError::Protocol(_) => "protocol",
-            TransoraError::Connection(_) => "connection",
-            TransoraError::Rejected { .. } => "rejected",
-            TransoraError::Config(_) => "config",
-            TransoraError::Cancelled => "cancelled",
+    /// 取发送任务记录的源路径（跨会话重试用；去重保序）。
+    pub fn retry_paths(conn: &Connection, task_id: &str) -> Result<Vec<String>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT source_path FROM transfer_files
+                 WHERE task_id = ?1 AND source_path IS NOT NULL ORDER BY file_index",
+            )
+            .map_err(TransoraError::Db)?;
+        let rows = stmt
+            .query_map(params![task_id], |r| r.get::<_, String>(0))
+            .map_err(TransoraError::Db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(TransoraError::Db)?);
         }
+        Ok(out)
     }
 }
 
@@ -370,7 +384,10 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 2);
+        assert_eq!(
+            current_version(&conn).unwrap(),
+            MIGRATIONS.last().unwrap().version
+        );
         // 关键表存在（业务表为空，迁移记录表有 2 行）
         for table in ["devices", "transfers", "transfer_files", "settings"] {
             let n: i64 = conn
@@ -381,7 +398,7 @@ mod tests {
         let migrations: i64 = conn
             .query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(migrations, 2);
+        assert_eq!(migrations, MIGRATIONS.len() as i64);
     }
 
     #[test]
@@ -390,14 +407,20 @@ mod tests {
         migrate(&conn).unwrap();
         // 重复执行不报错、不重复建表
         migrate(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 2);
+        assert_eq!(
+            current_version(&conn).unwrap(),
+            MIGRATIONS.last().unwrap().version
+        );
     }
 
     #[test]
     fn open_creates_and_applies() {
         let dir = tempfile::tempdir().unwrap();
         let conn = open(dir.path().join("t.db")).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 2);
+        assert_eq!(
+            current_version(&conn).unwrap(),
+            MIGRATIONS.last().unwrap().version
+        );
         // WAL 模式生效
         let mode: String = conn
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
@@ -473,11 +496,13 @@ mod tests {
                 name: "a.txt".into(),
                 size: 10,
                 sha256: "aa".repeat(32),
+                source_path: Some("C:/src/a.txt".into()),
             },
             transfers::FileRecord {
                 name: "d/b.bin".into(),
                 size: 20,
                 sha256: "bb".repeat(32),
+                source_path: None,
             },
         ];
         transfers::record_task(&conn, "t1", "send", "dev-a", "设备甲", &files).unwrap();
@@ -489,6 +514,11 @@ mod tests {
 
         // 成功结束
         transfers::finish_task(&conn, "t1", true, None, "lan_direct").unwrap();
+        // 跨会话重试路径可读回（仅 source_path 非空的条目）
+        assert_eq!(
+            transfers::retry_paths(&conn, "t1").unwrap(),
+            vec!["C:/src/a.txt".to_string()]
+        );
         let recent = transfers::list_recent(&conn, 10).unwrap();
         assert_eq!(recent[0]["status"], "done");
         assert_eq!(recent[0]["verified"], 1);

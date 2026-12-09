@@ -1,0 +1,29 @@
+# 变更日志
+
+## V1.0 开发中（2026-12-09）
+
+### Phase 0：技术验证（commit a1dafd5）
+- 仓库审查、环境备忘（企业代理配置）
+- Spike A：iroh 1.6 双进程互通、自托管 Relay、裸 QUIC 对照
+- Spike D/E/F：Windows 文件系统语义、路径安全、性能基线
+- ADR-0001~0004：仓库基线、iroh 网络栈、密码学身份、Tauri 框架
+- LICENSE：Apache-2.0
+
+### Phase 1：V1.0 基础设施（commits 28becf3 → 3d9143c）
+- `transora-core`：错误类型、设备身份（Ed25519）、路径安全、协议、SQLite 迁移、传输状态机
+- `connectivity`：UDP 广播发现（签名验证/防重放）、6 位配对码（限速/锁定）、传输会话
+- Tauri 壳：Endpoint 生命周期、发现/接受循环、命令与事件
+- UI：设备列表、配对、发送、接收确认、进度、历史、设置
+- 断点续传（接收端 `.part` 实测进度，发送端 seek）、取消/重试
+- NSIS 安装包
+
+### Phase 2：稳定性（commit 7600bb8）
+- 中断保留 `.part`；真实中断→重试→续传端到端测试
+- 磁盘空间预检、文件冲突三策略（覆盖确认/自动重命名/拒绝）
+- 性能基准：512 MiB = 36.3 MiB/s（含落盘+SHA-256）
+- cargo audit：0 漏洞
+- 三平台 CI 矩阵
+
+### V1.0 收尾（commit dca5bfe）
+- 系统托盘驻留（可配置）、单实例锁、拖放发送
+- clippy `-D warnings` 零警告

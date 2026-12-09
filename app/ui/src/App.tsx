@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import { useEffect, useRef, useState } from "react";
 
 interface IdentityInfo {
   device_id: string;
@@ -8,27 +10,168 @@ interface IdentityInfo {
   protocol_version: number;
 }
 
-/**
- * 首页/传输工作台骨架（06 UX 规范）：
- * - 顶部：品牌 + 设备身份（指纹可核验）
- * - 主体：拖放区（Phase 1 接入真实发送流程前不渲染为可用状态）
- * - 底部：接收目录与协议版本信息
- *
- * 约束：不把未实现功能伪装成可用 —— 传输按钮在传输集成完成前显示"开发中"。
- */
+interface Device {
+  device_id: string;
+  display_name: string;
+  platform: string | null;
+  trusted: boolean;
+  last_seen_at: string | null;
+}
+
+interface IncomingRequest {
+  request_id: number;
+  remote_device_id: string;
+  task_id: string;
+  files: { name: string; size: number }[];
+  total_bytes: number;
+}
+
+interface ProgressEvent {
+  task_id: string;
+  file_index: number;
+  file_name: string;
+  total_files: number;
+  total_bytes: number;
+  done_bytes: number;
+}
+
+interface TransferDone {
+  task_id: string;
+  direction: "send" | "recv";
+  ok: boolean;
+  error?: string;
+}
+
+interface HistoryItem {
+  task_id: string;
+  direction: string;
+  remote: string;
+  file_count: number;
+  total_bytes: number;
+  verified: number | null;
+  status: string;
+  error_kind: string | null;
+  connection_type: string | null;
+  started_at: string | null;
+}
+
+function fmtBytes(n: number): string {
+  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
+}
+
 export default function App() {
   const [identity, setIdentity] = useState<IdentityInfo | null>(null);
-  const [receiveDir, setReceiveDir] = useState<string>("");
-  const [error, setError] = useState<string>("");
+  const [receiveDir, setReceiveDir] = useState("");
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [pairingCode, setPairingCode] = useState<string>("");
+  const [pairInputId, setPairInputId] = useState("");
+  const [pairInputCode, setPairInputCode] = useState("");
+  const [pairMessage, setPairMessage] = useState("");
+  const [selectedTarget, setSelectedTarget] = useState<string>("");
+  const [incoming, setIncoming] = useState<IncomingRequest | null>(null);
+  const [progress, setProgress] = useState<ProgressEvent | null>(null);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
+  const unlisteners = useRef<UnlistenFn[]>([]);
+
+  const refreshDevices = () =>
+    invoke<Device[]>("list_devices").then(setDevices).catch(() => {});
+  const refreshHistory = () =>
+    invoke<HistoryItem[]>("list_transfers", { limit: 20 }).then(setHistory).catch(() => {});
 
   useEffect(() => {
-    invoke<IdentityInfo>("get_identity")
-      .then(setIdentity)
-      .catch((e) => setError(String(e)));
-    invoke<string>("get_receive_dir")
-      .then(setReceiveDir)
-      .catch(() => {});
+    invoke<IdentityInfo>("get_identity").then(setIdentity).catch(() => {});
+    invoke<string>("get_receive_dir").then(setReceiveDir).catch(() => {});
+    refreshDevices();
+    refreshHistory();
+
+    const regs = [
+      listen<Device>("device-discovered", () => refreshDevices()),
+      listen<Device>("device-paired", () => refreshDevices()),
+      listen<IncomingRequest>("incoming-request", (e) => setIncoming(e.payload)),
+      listen<ProgressEvent>("transfer-progress", (e) => setProgress(e.payload)),
+      listen<TransferDone>("transfer-done", (e) => {
+        setProgress(null);
+        setToast({
+          ok: e.payload.ok,
+          text: e.payload.ok
+            ? "传输完成，完整性校验通过"
+            : `传输失败：${e.payload.error ?? "未知原因"}`,
+        });
+        refreshHistory();
+        setTimeout(() => setToast(null), 6000);
+      }),
+    ];
+    Promise.all(regs).then((un) => {
+      unlisteners.current = un;
+    });
+    return () => unlisteners.current.forEach((u) => u());
   }, []);
+
+  const startPairing = async () => {
+    const r = await invoke<{ code: string }>("start_pairing");
+    setPairingCode(r.code);
+    setPairMessage("");
+  };
+
+  const submitPairing = async () => {
+    setPairMessage("正在连接…");
+    try {
+      const r = await invoke<{ accepted: boolean; reason?: string; display_name?: string }>(
+        "pair_with",
+        { deviceId: pairInputId, code: pairInputCode }
+      );
+      setPairMessage(
+        r.accepted
+          ? `配对成功：${r.display_name ?? "设备"}`
+          : `配对被拒绝：${r.reason ?? "原因未知"}`
+      );
+      if (r.accepted) {
+        setPairInputId("");
+        setPairInputCode("");
+        refreshDevices();
+      }
+    } catch (e) {
+      setPairMessage(`配对失败：${String(e)}`);
+    }
+  };
+
+  const pickAndSend = async () => {
+    if (!selectedTarget) {
+      setToast({ ok: false, text: "请先选择目标设备" });
+      return;
+    }
+    const files = await open({
+      multiple: true,
+      title: "选择要发送的文件",
+    });
+    if (!files) return;
+    const paths = Array.isArray(files) ? files : [files];
+    if (paths.length === 0) return;
+    try {
+      await invoke("send_files", { deviceId: selectedTarget, paths });
+    } catch (e) {
+      setToast({ ok: false, text: `发送失败：${String(e)}` });
+      setTimeout(() => setToast(null), 6000);
+    }
+  };
+
+  const respond = async (accept: boolean) => {
+    if (!incoming) return;
+    await invoke("respond_request", { requestId: incoming.request_id, accept });
+    setIncoming(null);
+  };
+
+  const changeReceiveDir = async () => {
+    const dir = await open({ directory: true, title: "选择接收目录" });
+    if (typeof dir === "string") {
+      await invoke("set_receive_dir", { path: dir });
+      setReceiveDir(dir);
+    }
+  };
 
   return (
     <div className="app">
@@ -48,41 +191,162 @@ export default function App() {
       </header>
 
       <main className="content">
-        {error && <div className="error-banner">{error}</div>}
+        {toast && (
+          <div className={toast.ok ? "ok-banner" : "error-banner"}>{toast.text}</div>
+        )}
 
-        <section className="dropzone" aria-label="文件拖放区">
-          <div className="dropzone-inner">
-            <div className="capypy-placeholder" aria-hidden="true">
-              🦫
-            </div>
-            <h2>把文件拖到这里</h2>
-            <p>设备间端到端直连传输，校验后才算送达</p>
+        {/* 设备列表 */}
+        <section className="card">
+          <div className="card-head">
+            <h3>设备</h3>
+            <button className="btn-small" onClick={startPairing}>
+              显示配对码
+            </button>
           </div>
+          {pairingCode && (
+            <div className="pairing-code">
+              配对码 <b>{pairingCode}</b>
+              <span className="muted">（120 秒内有效，3 次错误锁定）</span>
+            </div>
+          )}
+          <div className="pair-form">
+            <input
+              placeholder="对方设备 ID（从对方设备页复制）"
+              value={pairInputId}
+              onChange={(e) => setPairInputId(e.target.value)}
+            />
+            <input
+              placeholder="对方配对码"
+              value={pairInputCode}
+              onChange={(e) => setPairInputCode(e.target.value)}
+              maxLength={6}
+            />
+            <button className="btn-small" onClick={submitPairing}>
+              连接配对
+            </button>
+          </div>
+          {pairMessage && <div className="muted pair-message">{pairMessage}</div>}
+          <ul className="device-list">
+            {devices.map((d) => (
+              <li key={d.device_id}>
+                <label>
+                  <input
+                    type="radio"
+                    name="target"
+                    checked={selectedTarget === d.device_id}
+                    onChange={() => setSelectedTarget(d.device_id)}
+                  />
+                  <span className="device-name">{d.display_name}</span>
+                  <span className="muted">
+                    {d.platform} · {d.trusted ? "已配对" : "未配对"}
+                  </span>
+                </label>
+              </li>
+            ))}
+            {devices.length === 0 && (
+              <li className="muted">
+                还没有发现设备 —— 在另一台设备上打开 Transora 即可自动发现
+              </li>
+            )}
+          </ul>
         </section>
 
-        <section className="status-row">
-          <div className="card">
-            <h3>连接方式</h3>
-            <p className="muted">
-              局域网直连 / 互联网 P2P / 加密中继
-              <br />
-              <span className="dev-note">网络集成开发中（Phase 1）</span>
-            </p>
+        {/* 发送 */}
+        <section className="card">
+          <div className="card-head">
+            <h3>发送文件</h3>
+            <button className="btn-primary" onClick={pickAndSend}>
+              选择文件发送
+            </button>
           </div>
-          <div className="card">
-            <h3>协议与安全</h3>
-            <p className="muted">
-              协议版本 v{identity?.protocol_version ?? "…"} · SHA-256 完整性校验
-              <br />
-              <span className="dev-note">传输功能开发中（Phase 1）</span>
-            </p>
-          </div>
+          {progress && (
+            <div className="progress">
+              <div className="progress-bar">
+                <div
+                  className="progress-fill"
+                  style={{
+                    width: `${Math.min(100, (progress.done_bytes / Math.max(1, progress.total_bytes)) * 100)}%`,
+                  }}
+                />
+              </div>
+              <span className="muted">
+                {progress.file_name} · {fmtBytes(progress.done_bytes)} /{" "}
+                {fmtBytes(progress.total_bytes)}
+              </span>
+            </div>
+          )}
+        </section>
+
+        {/* 历史 */}
+        <section className="card">
+          <h3>最近传输</h3>
+          <ul className="history">
+            {history.map((h) => (
+              <li key={h.task_id}>
+                <span className={h.direction === "send" ? "dir-send" : "dir-recv"}>
+                  {h.direction === "send" ? "↑ 发送" : "↓ 接收"}
+                </span>
+                <span className="muted">
+                  {h.remote} · {h.file_count} 个文件 · {fmtBytes(h.total_bytes)}
+                </span>
+                <span
+                  className={
+                    h.status === "done"
+                      ? "st-done"
+                      : h.status === "failed"
+                        ? "st-failed"
+                        : "st-active"
+                  }
+                >
+                  {h.status === "done"
+                    ? "已完成 ✓"
+                    : h.status === "failed"
+                      ? "失败"
+                      : "进行中"}
+                </span>
+              </li>
+            ))}
+            {history.length === 0 && <li className="muted">暂无传输记录</li>}
+          </ul>
         </section>
       </main>
 
+      {/* 接收确认弹窗 */}
+      {incoming && (
+        <div className="modal-mask">
+          <div className="modal">
+            <h2>收到传输请求</h2>
+            <p className="muted">
+              来自设备 <b>{incoming.remote_device_id.slice(0, 16)}…</b>，共{" "}
+              {incoming.files.length} 个文件（{fmtBytes(incoming.total_bytes)}）：
+            </p>
+            <ul className="file-list">
+              {incoming.files.map((f) => (
+                <li key={f.name}>
+                  {f.name} <span className="muted">({fmtBytes(f.size)})</span>
+                </li>
+              ))}
+            </ul>
+            <p className="muted">保存到：{receiveDir}</p>
+            <div className="modal-actions">
+              <button className="btn-primary" onClick={() => respond(true)}>
+                接受
+              </button>
+              <button className="btn-secondary" onClick={() => respond(false)}>
+                拒绝
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <footer className="footer">
+        <span className="muted">接收目录：{receiveDir || "…"}</span>
+        <button className="btn-small" onClick={changeReceiveDir}>
+          更改
+        </button>
         <span className="muted">
-          接收目录：{receiveDir || "…"}
+          协议 v{identity?.protocol_version ?? "…"} · SHA-256 校验
         </span>
       </footer>
     </div>

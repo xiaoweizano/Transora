@@ -4,6 +4,7 @@
 //! 桌面（Tauri）、Android（V1.2 UniFFI）均复用本 crate。
 //! 网络层（iroh 类型）不得外泄出 `connectivity` 模块。
 
+pub mod connectivity;
 pub mod error;
 pub mod identity;
 pub mod paths;

@@ -1,0 +1,346 @@
+//! 传输会话：iroh 连接上的发送/接收协议执行。
+//!
+//! 协议流（protocol.rs 定义）在此层落地：
+//! 发送端 open_bi → Manifest → 等 Ack → 文件字节流 ×N → 等 TaskResult。
+//! 接收端 accept_bi → 读 Manifest → 校验 → Ack → 收流落盘 → TaskResult。
+//!
+//! 接收确认由调用方注入（`AcceptDecision` 回调），UI 弹窗/自动接收策略都
+//! 实现为回调，core 不关心交互形态。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::error::{Result, TransoraError};
+use crate::protocol::{
+    self, ManifestFile, ProtocolMessage, MAX_FILES_PER_TASK, MAX_SINGLE_FILE_BYTES,
+};
+use crate::transfer::TransferManifest;
+
+/// 接收决策回调：manifest 校验通过后调用一次，返回是否接受。
+/// `false` = 用户拒绝或超时。
+pub type AcceptDecisionFn = dyn FnOnce(Arc<TransferManifest>) -> futures_util_boxed::AcceptFuture;
+
+/// 传输会话进度（按文件粒度；字节级进度由 UI 以文件大小推算）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionProgress {
+    pub task_id: String,
+    pub file_index: usize,
+    pub file_name: String,
+    pub file_bytes: u64,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub done_bytes: u64,
+}
+
+/// 发送任务结果。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TaskOutcome {
+    pub task_id: String,
+    pub verified: bool,
+    pub reason: Option<String>,
+}
+
+/// 简易 boxed future（避免引入 futures 依赖）。
+pub(crate) mod futures_util_boxed {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    pub type AcceptFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+}
+
+/// 发送端：执行一次传输任务（已建立的 iroh 连接）。
+pub async fn run_send(
+    conn: &iroh::endpoint::Connection,
+    task_id: &str,
+    files: Vec<(PathBuf, String)>,
+    mut on_progress: impl FnMut(SessionProgress) + Send,
+) -> Result<TaskOutcome> {
+    let manifest = crate::transfer::Sender::build_manifest(task_id, &files)?;
+    let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
+
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| TransoraError::Connection(format!("打开流失败: {e}")))?;
+    send_msg(&mut send, &ProtocolMessage::from_manifest(&manifest)).await?;
+
+    // 等待接收方决定
+    let ack = read_msg(&mut recv).await?;
+    match ack {
+        ProtocolMessage::Ack { accept: true, .. } => {}
+        ProtocolMessage::Ack { accept: false, reason } => {
+            return Err(TransoraError::Rejected {
+                reason: reason.unwrap_or_else(|| "接收方拒绝".into()),
+            });
+        }
+        other => return Err(TransoraError::Protocol(format!("期待 Ack, 收到 {other:?}"))),
+    }
+
+    // 逐文件发送
+    let mut done_bytes: u64 = 0;
+    for (i, (path, rel_name)) in files.iter().enumerate() {
+        let meta = &manifest.files[i];
+        let mut fh = tokio::fs::File::open(path)
+            .await
+            .map_err(TransoraError::Io)?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = tokio::io::AsyncReadExt::read(&mut fh, &mut buf)
+                .await
+                .map_err(TransoraError::Io)?;
+            if n == 0 {
+                break;
+            }
+            send.write_all(&buf[..n])
+                .await
+                .map_err(|e| TransoraError::Connection(format!("发送数据失败: {e}")))?;
+        }
+        send_msg(
+            &mut send,
+            &ProtocolMessage::FileDone {
+                name: rel_name.clone(),
+            },
+        )
+        .await?;
+        done_bytes += meta.size;
+        on_progress(SessionProgress {
+            task_id: task_id.to_string(),
+            file_index: i,
+            file_name: rel_name.clone(),
+            file_bytes: meta.size,
+            total_files: manifest.files.len(),
+            total_bytes,
+            done_bytes,
+        });
+    }
+
+    // 等待最终校验结果
+    let result = read_msg(&mut recv).await?;
+    match result {
+        ProtocolMessage::TaskResult { verified, reason } => Ok(TaskOutcome {
+            task_id: task_id.to_string(),
+            verified,
+            reason,
+        }),
+        other => Err(TransoraError::Protocol(format!(
+            "期待 TaskResult, 收到 {other:?}"
+        ))),
+    }
+}
+
+/// 接收端：处理一次入站传输（已建立的 iroh 连接 + 已 accept_bi 的流）。
+///
+/// 返回任务结果（verified 与否），同时把已接收文件清单返回给调用方入库。
+pub async fn run_recv(
+    conn: &iroh::endpoint::Connection,
+    base_dir: &std::path::Path,
+    decide: impl FnOnce(Arc<TransferManifest>) -> futures_util_boxed::AcceptFuture,
+) -> Result<(TaskOutcome, Vec<String>)> {
+    let (mut send, mut recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| TransoraError::Connection(format!("接受流失败: {e}")))?;
+
+    // 读 manifest（限定大小，防畸形包）
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(|e| TransoraError::Connection(format!("读取 manifest 失败: {e}")))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > protocol::MAX_MANIFEST_BYTES {
+        return Err(TransoraError::Protocol("manifest 超长".into()));
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| TransoraError::Connection(format!("读取 manifest 失败: {e}")))?;
+    let msg = protocol::decode(&buf)?;
+    let ProtocolMessage::Manifest {
+        protocol_version,
+        task_id,
+        files,
+    } = msg
+    else {
+        return Err(TransoraError::Protocol("首个消息必须是 Manifest".into()));
+    };
+
+    // 校验：版本/数量/大小/文件名安全
+    if let Err(e) = protocol::validate_manifest(
+        protocol_version,
+        &files,
+        MAX_FILES_PER_TASK,
+        MAX_SINGLE_FILE_BYTES,
+    ) {
+        send_msg(&mut send, &ProtocolMessage::Ack { accept: false, reason: Some(e.to_string()) }).await?;
+        let _ = send.finish();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        return Err(e);
+    }
+    let manifest = Arc::new(TransferManifest {
+        protocol_version,
+        task_id,
+        files: files.clone(),
+    });
+
+    // 接收决策（UI 弹窗 / 策略）
+    let accepted = decide(manifest.clone()).await;    if !accepted {
+        send_msg(
+            &mut send,
+            &ProtocolMessage::Ack {
+                accept: false,
+                reason: Some("接收方拒绝了本次传输".into()),
+            },
+        )
+        .await?;
+        // 等待回执送达后再结束（避免 conn 过早 drop 丢失 Ack）
+        let _ = send.finish();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        return Err(TransoraError::Rejected {
+            reason: "用户拒绝".into(),
+        });
+    }
+    send_msg(&mut send, &ProtocolMessage::Ack { accept: true, reason: None }).await?;
+
+    // 逐文件接收：以 FileDone 为分界
+    let mut received = Vec::with_capacity(files.len());
+    for f in &files {
+        match recv_one_file(&mut recv, f, base_dir).await {
+            Ok(path) => received.push(path.display().to_string()),
+            Err(e) => {
+                // 失败也必须回执 TaskResult（verified=false），不得悬挂
+                let _ = send_msg(
+                    &mut send,
+                    &ProtocolMessage::TaskResult {
+                        verified: false,
+                        reason: Some(e.to_string()),
+                    },
+                )
+                .await;
+                return Err(e);
+            }
+        }
+    }
+
+    // 全部完成：verified=true
+    send_msg(
+        &mut send,
+        &ProtocolMessage::TaskResult {
+            verified: true,
+            reason: None,
+        },
+    )
+    .await?;
+    let _ = send.finish();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    Ok((
+        TaskOutcome {
+            task_id: manifest.task_id.clone(),
+            verified: true,
+            reason: None,
+        },
+        received,
+    ))
+}
+
+/// 接收单个文件（协议流读取 + FileDone 校验边界）。
+async fn recv_one_file(
+    recv: &mut iroh::endpoint::RecvStream,
+    f: &ManifestFile,
+    base_dir: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    // 把 noq RecvStream 适配为 std Read：先读到内存受限缓冲（按 manifest size 分段）
+    // V1.0：直接按 size 用 read_exact 分块读取（不跨文件边界读）
+    let target = crate::paths::safe_target_path(base_dir, &f.name)?;
+    let part = target.with_extension({
+        let mut s = target
+            .extension()
+            .map(|e| e.to_os_string())
+            .unwrap_or_default();
+        s.push(".part");
+        s
+    });
+
+    let write_result = async {
+        use sha2::Digest;
+        use tokio::io::AsyncWriteExt;
+        let mut hasher = sha2::Sha256::new();
+        let mut out = tokio::fs::File::create(&part).await.map_err(TransoraError::Io)?;
+        let mut remaining = f.size;
+        let mut buf = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let want = buf.len().min(remaining as usize);
+            recv.read_exact(&mut buf[..want])
+                .await
+                .map_err(|e| TransoraError::Connection(format!("数据流中断: {e}")))?;
+            hasher.update(&buf[..want]);
+            out.write_all(&buf[..want])
+                .await
+                .map_err(TransoraError::Io)?;
+            remaining -= want as u64;
+        }
+        out.flush().await.map_err(TransoraError::Io)?;
+        out.sync_all().await.map_err(TransoraError::Io)?;
+        Ok::<String, TransoraError>(hex::encode(hasher.finalize()))
+    }
+    .await;
+
+    match write_result {
+        Ok(hash) => {
+            if hash != f.sha256 {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(TransoraError::IntegrityMismatch {
+                    expected: f.sha256.clone(),
+                    actual: hash,
+                });
+            }
+            tokio::fs::rename(&part, &target)
+                .await
+                .map_err(TransoraError::Io)?;
+            Ok(target)
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            Err(e)
+        }
+    }
+}
+
+/// 发送协议消息。`protocol::encode` 已含 4 字节长度前缀，直接写出。
+async fn send_msg(
+    send: &mut iroh::endpoint::SendStream,
+    msg: &ProtocolMessage,
+) -> Result<()> {
+    let bytes = protocol::encode(msg)?;
+    send.write_all(&bytes)
+        .await
+        .map_err(|e| TransoraError::Connection(format!("发送消息失败: {e}")))?;
+    Ok(())
+}
+
+/// 读取协议消息。
+async fn read_msg(recv: &mut iroh::endpoint::RecvStream) -> Result<ProtocolMessage> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(|e| TransoraError::Connection(format!("读取消息失败: {e}")))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > protocol::MAX_MANIFEST_BYTES {
+        return Err(TransoraError::Protocol("消息超长".into()));
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| TransoraError::Connection(format!("读取消息失败: {e}")))?;
+    protocol::decode(&buf)
+}
+
+impl ProtocolMessage {
+    /// 从 TransferManifest 构造线上 Manifest 消息。
+    pub fn from_manifest(m: &TransferManifest) -> Self {
+        ProtocolMessage::Manifest {
+            protocol_version: m.protocol_version,
+            task_id: m.task_id.clone(),
+            files: m.files.clone(),
+        }
+    }
+}

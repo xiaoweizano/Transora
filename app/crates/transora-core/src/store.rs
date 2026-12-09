@@ -121,6 +121,235 @@ pub fn current_version(conn: &Connection) -> Result<i64> {
     .map_err(crate::error::TransoraError::Db)
 }
 
+/// 设备表 CRUD（connectivity 模块使用）。
+pub mod devices {
+    use rusqlite::{params, Connection};
+
+    use crate::error::Result;
+
+    /// 本地记录的设备（发现过的或配对过的）。
+    #[derive(Debug, Clone, serde::Serialize)]
+    pub struct Device {
+        pub device_id: String,
+        pub display_name: String,
+        pub platform: Option<String>,
+        pub trusted: bool,
+        pub last_seen_at: Option<String>,
+    }
+
+    /// 插入或更新设备（发现时 upsert，不覆盖信任状态）。
+    pub fn upsert(
+        conn: &Connection,
+        device_id: &str,
+        display_name: &str,
+        platform: &str,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO devices (device_id, display_name, platform, trusted, last_seen_at)
+             VALUES (?1, ?2, ?3, 0, datetime('now'))
+             ON CONFLICT(device_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                platform = excluded.platform,
+                last_seen_at = datetime('now')",
+            params![device_id, display_name, platform],
+        )
+        .map_err(crate::error::TransoraError::Db)?;
+        Ok(())
+    }
+
+    /// 设置信任状态（配对成功 / 撤销）。
+    pub fn set_trusted(conn: &Connection, device_id: &str, trusted: bool) -> Result<bool> {
+        let n = conn
+            .execute(
+                "UPDATE devices SET trusted = ?2 WHERE device_id = ?1",
+                params![device_id, trusted as i64],
+            )
+            .map_err(crate::error::TransoraError::Db)?;
+        Ok(n > 0)
+    }
+
+    /// 删除设备（撤销并清除记录）。
+    pub fn remove(conn: &Connection, device_id: &str) -> Result<bool> {
+        let n = conn
+            .execute("DELETE FROM devices WHERE device_id = ?1", params![device_id])
+            .map_err(crate::error::TransoraError::Db)?;
+        Ok(n > 0)
+    }
+
+    /// 列出全部设备（按最近联系排序）。
+    pub fn list(conn: &Connection) -> Result<Vec<Device>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT device_id, display_name, platform, trusted, last_seen_at
+                 FROM devices ORDER BY last_seen_at DESC",
+            )
+            .map_err(crate::error::TransoraError::Db)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Device {
+                    device_id: r.get(0)?,
+                    display_name: r.get(1)?,
+                    platform: r.get(2)?,
+                    trusted: r.get::<_, i64>(3)? != 0,
+                    last_seen_at: r.get(4)?,
+                })
+            })
+            .map_err(crate::error::TransoraError::Db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(crate::error::TransoraError::Db)?);
+        }
+        Ok(out)
+    }
+
+    /// 列出全部可信设备 ID（启动时加载进允许列表）。
+    pub fn trusted_ids(conn: &Connection) -> Result<Vec<String>> {
+        let mut stmt = conn
+            .prepare("SELECT device_id FROM devices WHERE trusted = 1")
+            .map_err(crate::error::TransoraError::Db)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(crate::error::TransoraError::Db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(crate::error::TransoraError::Db)?);
+        }
+        Ok(out)
+    }
+}
+
+/// 传输任务历史记录（transfers / transfer_files 表）。
+pub mod transfers {
+    use rusqlite::{params, Connection};
+
+    use crate::error::{Result, TransoraError};
+
+    /// 单文件记录（manifest 投影）。
+    #[derive(Debug, Clone)]
+    pub struct FileRecord {
+        pub name: String,
+        pub size: u64,
+        pub sha256: String,
+    }
+
+    /// 任务开始时插入记录（status=active）。
+    pub fn record_task(
+        conn: &Connection,
+        task_id: &str,
+        direction: &str, // send | recv
+        remote_device_id: &str,
+        remote_display_name: &str,
+        files: &[FileRecord],
+    ) -> Result<()> {
+        let total: u64 = files.iter().map(|f| f.size).sum();
+        conn.execute(
+            "INSERT INTO transfers
+                (task_id, direction, remote_device_id, remote_display_name, file_count, total_bytes, status, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', datetime('now'))",
+            params![task_id, direction, remote_device_id, remote_display_name, files.len() as i64, total as i64],
+        )
+        .map_err(TransoraError::Db)?;
+        for (i, f) in files.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO transfer_files (task_id, file_index, name, size, sha256, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'active')",
+                params![task_id, i as i64, f.name, f.size as i64, f.sha256],
+            )
+            .map_err(TransoraError::Db)?;
+        }
+        Ok(())
+    }
+
+    /// 任务结束：写结果。错误信息只存错误种类与用户可见消息，不写文件名/路径（脱敏约束）。
+    pub fn finish_task(
+        conn: &Connection,
+        task_id: &str,
+        verified: bool,
+        error: Option<&crate::error::TransoraError>,
+        connection_type: &str,
+    ) -> Result<()> {
+        let (status, error_kind, error_message): (&str, Option<String>, Option<String>) = match error
+        {
+            Some(e) => (
+                "failed",
+                Some(kind_of(e).to_string()),
+                Some(e.to_string()),
+            ),
+            None => {
+                if verified {
+                    ("done", None, None)
+                } else {
+                    ("failed", Some("integrity".into()), Some("完整性校验失败".into()))
+                }
+            }
+        };
+        let tx = conn.unchecked_transaction().map_err(TransoraError::Db)?;
+        tx.execute(
+            "UPDATE transfers
+             SET verified = ?2, status = ?3, error_kind = ?4, error_message = ?5,
+                 connection_type = ?6, finished_at = datetime('now')
+             WHERE task_id = ?1",
+            params![task_id, verified as i64, status, error_kind, error_message, connection_type],
+        )
+        .map_err(TransoraError::Db)?;
+        tx.execute(
+            "UPDATE transfer_files SET status = ?2 WHERE task_id = ?1",
+            params![task_id, if verified { "done" } else { "failed" }],
+        )
+        .map_err(TransoraError::Db)?;
+        tx.commit().map_err(TransoraError::Db)?;
+        Ok(())
+    }
+
+    /// 最近任务（历史列表，时间倒序）。
+    pub fn list_recent(conn: &Connection, limit: usize) -> Result<Vec<serde_json::Value>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT task_id, direction, remote_display_name, file_count, total_bytes,
+                        verified, status, error_kind, connection_type, started_at, finished_at
+                 FROM transfers ORDER BY started_at DESC LIMIT ?1",
+            )
+            .map_err(TransoraError::Db)?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(serde_json::json!({
+                    "task_id": r.get::<_, String>(0)?,
+                    "direction": r.get::<_, String>(1)?,
+                    "remote": r.get::<_, String>(2)?,
+                    "file_count": r.get::<_, i64>(3)?,
+                    "total_bytes": r.get::<_, i64>(4)?,
+                    "verified": r.get::<_, Option<i64>>(5)?,
+                    "status": r.get::<_, String>(6)?,
+                    "error_kind": r.get::<_, Option<String>>(7)?,
+                    "connection_type": r.get::<_, Option<String>>(8)?,
+                    "started_at": r.get::<_, Option<String>>(9)?,
+                    "finished_at": r.get::<_, Option<String>>(10)?,
+                }))
+            })
+            .map_err(TransoraError::Db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(TransoraError::Db)?);
+        }
+        Ok(out)
+    }
+
+    fn kind_of(e: &crate::error::TransoraError) -> &'static str {
+        match e {
+            TransoraError::UnsafePath(_) => "unsafe_path",
+            TransoraError::ManifestLimit(_) => "manifest_limit",
+            TransoraError::IntegrityMismatch { .. } => "integrity",
+            TransoraError::Io(_) => "io",
+            TransoraError::Db(_) => "db",
+            TransoraError::Protocol(_) => "protocol",
+            TransoraError::Connection(_) => "connection",
+            TransoraError::Rejected { .. } => "rejected",
+            TransoraError::Config(_) => "config",
+            TransoraError::Cancelled => "cancelled",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +426,63 @@ mod tests {
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         migrate(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn device_upsert_trust_revoke_flow() {
+        let conn = open_in_memory_fresh();
+
+        devices::upsert(&conn, "dev-a", "设备甲", "windows").unwrap();
+        devices::upsert(&conn, "dev-b", "设备乙", "macos").unwrap();
+        // upsert 不覆盖信任状态（再次发现不自动信任）
+        devices::upsert(&conn, "dev-a", "设备甲2", "windows").unwrap();
+        let list = devices::list(&conn).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(!list.iter().any(|d| d.device_id == "dev-a" && d.trusted));
+        assert_eq!(list[0].display_name, "设备甲2");
+
+        devices::set_trusted(&conn, "dev-a", true).unwrap();
+        assert_eq!(devices::trusted_ids(&conn).unwrap(), vec!["dev-a"]);
+
+        devices::set_trusted(&conn, "dev-a", false).unwrap();
+        assert!(devices::trusted_ids(&conn).unwrap().is_empty());
+
+        assert!(devices::remove(&conn, "dev-a").unwrap());
+        assert!(!devices::remove(&conn, "dev-a").unwrap());
+        assert_eq!(devices::list(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn transfer_history_lifecycle() {
+        let conn = open_in_memory_fresh();
+        let files = vec![
+            transfers::FileRecord { name: "a.txt".into(), size: 10, sha256: "aa".repeat(32) },
+            transfers::FileRecord { name: "d/b.bin".into(), size: 20, sha256: "bb".repeat(32) },
+        ];
+        transfers::record_task(&conn, "t1", "send", "dev-a", "设备甲", &files).unwrap();
+
+        let recent = transfers::list_recent(&conn, 10).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0]["status"], "active");
+        assert_eq!(recent[0]["total_bytes"], 30);
+
+        // 成功结束
+        transfers::finish_task(&conn, "t1", true, None, "lan_direct").unwrap();
+        let recent = transfers::list_recent(&conn, 10).unwrap();
+        assert_eq!(recent[0]["status"], "done");
+        assert_eq!(recent[0]["verified"], 1);
+        assert_eq!(recent[0]["connection_type"], "lan_direct");
+
+        // 失败任务（错误信息含种类）
+        transfers::record_task(&conn, "t2", "recv", "dev-b", "设备乙", &files).unwrap();
+        let err = crate::error::TransoraError::IntegrityMismatch {
+            expected: "x".into(),
+            actual: "y".into(),
+        };
+        transfers::finish_task(&conn, "t2", false, Some(&err), "p2p").unwrap();
+        let recent = transfers::list_recent(&conn, 10).unwrap();
+        let t2 = recent.iter().find(|t| t["task_id"] == "t2").unwrap();
+        assert_eq!(t2["status"], "failed");
+        assert_eq!(t2["error_kind"], "integrity");
     }
 }

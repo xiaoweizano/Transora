@@ -19,7 +19,7 @@
    - `poc/`：技术验证代码（Spike A/D/E），独立于正式工程，允许快速废弃。
    - Phase 1 起建立正式 Rust workspace（`app/` 内含 Tauri shell 与核心 crate），与 `poc/` 分离。
 3. `.gitattributes` 统一 LF；`.gitignore` 排除 `target/`、`node_modules/`、本地 SQLite 文件。
-4. LICENSE 暂缺（风险 R2）：Phase 0 结束前与用户确认（候选：MIT / Apache-2.0）。
+4. LICENSE：**Apache-2.0**（用户 2026-12-09 确认），`LICENSE` 文件已落盘；全部直接依赖（iroh/quinn/tauri 等）为 MIT OR Apache-2.0 双许可，兼容。
 
 ## 后果
 

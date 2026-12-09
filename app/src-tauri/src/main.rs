@@ -1,7 +1,8 @@
 //! Transora 桌面壳入口。
 //!
-//! 壳只做桥接：身份/传输/存储逻辑都在 transora-core。
-//! 网络层（iroh）集成逐步迁入 `connectivity` 模块（Phase 1 进行中）。
+//! 壳只做桥接：身份/传输/存储/连接逻辑都在 transora-core。
+//! 本文件负责：Endpoint 生命周期、发现循环、连接接受循环、
+//! Tauri 命令与事件（UI 交互）。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -11,32 +12,47 @@ fn main() {
 
 /// 独立库（便于集成测试与移动端复用入口结构）。
 pub mod app_lib {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
     use std::path::PathBuf;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use serde::Serialize;
-    use tauri::Manager;
+    use tauri::{AppHandle, Emitter, Manager};
+    use tokio::sync::oneshot;
 
-    /// 应用状态：设备身份 + 本地数据库路径。
+    use transora_core::connectivity::{self, discovery, pairing, DeviceAllowList};
+    use transora_core::error::{Result as CoreResult, TransoraError};
+    use transora_core::identity::DeviceIdentity;
+    use transora_core::store::{devices, transfers};
+    use transora_core::transfer::TransferManifest;
+
+    /// 接收请求确认超时（用户未响应则拒绝；不静默接收未知设备）。
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// 应用状态。
     pub struct AppState {
-        pub identity: transora_core::identity::DeviceIdentity,
+        pub identity: DeviceIdentity,
         pub db_path: PathBuf,
-        pub receive_dir: PathBuf,
-        _state_guard: Mutex<()>,
+        pub receive_dir: Mutex<PathBuf>,
+        pub manager: Arc<connectivity::ConnectionManager>,
+        /// 发现映射：device_id → 最近一次广播的直连地址（IP 取自广播源，端口取自载荷）
+        pub discovered: Mutex<HashMap<String, SocketAddr>>,
+        /// 接收确认等待表：request_id → 决定发送端
+        pub pending_requests: Mutex<HashMap<u32, oneshot::Sender<bool>>>,
+        pub next_request_id: AtomicU32,
     }
 
     impl AppState {
-        pub fn identity_info(&self) -> IdentityInfo {
-            IdentityInfo {
-                device_id: self.identity.device_id().to_string(),
-                display_name: self.identity.display_name().to_string(),
-                fingerprint: self.identity.fingerprint(),
-                protocol_version: transora_core::PROTOCOL_VERSION,
-            }
+        /// 打开数据库连接（每次命令独立连接，避免跨线程共享句柄）。
+        pub fn db(&self) -> CoreResult<rusqlite::Connection> {
+            transora_core::store::open(&self.db_path)
         }
     }
 
-    #[derive(Debug, Serialize)]
+    #[derive(Debug, Serialize, Clone)]
     pub struct IdentityInfo {
         pub device_id: String,
         pub display_name: String,
@@ -44,8 +60,16 @@ pub mod app_lib {
         pub protocol_version: u32,
     }
 
-    /// 解析应用数据目录（%APPDATA%/Transora 等）。
-    fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    /// 解析应用数据目录。
+    /// 支持 `TRANSORA_DATA_DIR` 环境变量覆盖（便携模式 / 同机多实例测试）。
+    fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+        if let Ok(override_dir) = std::env::var("TRANSORA_DATA_DIR") {
+            if !override_dir.trim().is_empty() {
+                let p = PathBuf::from(override_dir);
+                std::fs::create_dir_all(&p).map_err(|e| format!("无法创建数据目录: {e}"))?;
+                return Ok(p);
+            }
+        }
         let dir = app
             .path()
             .app_data_dir()
@@ -67,34 +91,80 @@ pub mod app_lib {
             .plugin(tauri_plugin_fs::init())
             .plugin(tauri_plugin_clipboard_manager::init())
             .setup(|app| {
-                let dir = data_dir(app.handle()).map_err(std::io::Error::other)?;
-                // 身份：加载或生成
-                let identity = match transora_core::identity::DeviceIdentity::load_from_dir(&dir)? {
-                    Some(id) => id,
-                    None => {
-                        let hostname = hostname_of();
-                        let id = transora_core::identity::DeviceIdentity::generate(hostname);
-                        id.save_to_dir(&dir)?;
-                        id
-                    }
-                };
+                let handle = app.handle().clone();
+                let dir = data_dir(&handle).map_err(std::io::Error::other)?;
+                let identity =
+                    match DeviceIdentity::load_from_dir(&dir).map_err(std::io::Error::other)? {
+                        Some(id) => id,
+                        None => {
+                            let id = DeviceIdentity::generate(hostname_of());
+                            id.save_to_dir(&dir).map_err(std::io::Error::other)?;
+                            id
+                        }
+                    };
                 let receive_dir = dir.join("received");
                 std::fs::create_dir_all(&receive_dir)?;
                 let db_path = dir.join("transora.db");
-                // 启动即应用迁移（失败则启动失败，明确报错）
-                let _conn = transora_core::store::open(&db_path)?;
-                tracing::info!("Transora 启动完成，数据目录: {}", dir.display());
-                app.manage(AppState {
-                    identity,
-                    db_path,
-                    receive_dir,
-                    _state_guard: Mutex::new(()),
+                let db = transora_core::store::open(&db_path)?;
+
+                // Relay 配置：settings 表 key=relay_url（V1.0 手动配置；默认仅局域网）
+                let relay_url: Option<String> = db
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'relay_url'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                    .filter(|s| !s.is_empty());
+                let manager = tauri::async_runtime::block_on(async {
+                    connectivity::ConnectionManager::new(identity.clone(), relay_url.as_deref())
+                        .await
+                })
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let manager = Arc::new(manager);
+                let allow_list = DeviceAllowList::load_trusted(devices::trusted_ids(&db)?);
+                drop(db);
+                let _ = allow_list; // 会话准入列表（自动接收策略 V1.0 暂未启用，弹出确认）
+
+                let port = local_quic_port(manager.endpoint());
+                let state = Arc::new(AppState {
+                    identity: identity.clone(),
+                    db_path: db_path.clone(),
+                    receive_dir: Mutex::new(receive_dir),
+                    manager: manager.clone(),
+                    discovered: Mutex::new(HashMap::new()),
+                    pending_requests: Mutex::new(HashMap::new()),
+                    next_request_id: AtomicU32::new(1),
                 });
+                app.manage(state.clone());
+
+                // 后台：发现循环（广播 + 监听）
+                tauri::async_runtime::spawn(discovery_loop(handle.clone(), state.clone(), port));
+                // 后台：连接接受循环
+                let accept_state = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    accept_loop(handle, accept_state, manager).await;
+                });
+
+                tracing::info!(
+                    "Transora 启动完成 endpoint={} relay={:?} 数据目录: {}",
+                    identity.device_id(),
+                    relay_url,
+                    dir.display()
+                );
                 Ok(())
             })
             .invoke_handler(tauri::generate_handler![
                 get_identity,
                 get_receive_dir,
+                set_receive_dir,
+                network_status,
+                list_devices,
+                start_pairing,
+                pair_with,
+                send_files,
+                respond_request,
+                list_transfers,
             ])
             .run(tauri::generate_context!())
             .expect("Transora 启动失败");
@@ -106,15 +176,591 @@ pub mod app_lib {
             .unwrap_or_else(|_| "Transora 设备".into())
     }
 
-    /// 返回设备身份信息（UI 首页展示）。
-    #[tauri::command]
-    fn get_identity(state: tauri::State<AppState>) -> IdentityInfo {
-        state.identity_info()
+    /// 取 Endpoint 本地 QUIC 端口（用于发现广播）。
+    fn local_quic_port(endpoint: &iroh::Endpoint) -> u16 {
+        endpoint
+            .addr()
+            .ip_addrs()
+            .next()
+            .and_then(|a| match a {
+                std::net::SocketAddr::V4(v4) => Some(v4.port()),
+                _ => None,
+            })
+            .unwrap_or(0)
     }
 
-    /// 返回当前接收目录。
+    /// 发现循环：周期广播自身 + 轮询收到的广播。
+    async fn discovery_loop(handle: AppHandle, state: Arc<AppState>, quic_port: u16) {
+        let bsock = match discovery::open_broadcast_socket() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("发现广播套接字失败: {e}");
+                return;
+            }
+        };
+        let lsock = match discovery::open_listen_socket() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("发现监听套接字失败（端口可能被占用）: {e}");
+                return;
+            }
+        };
+        loop {
+            // 广播自身
+            if let Ok(packet) =
+                discovery::build_announce(&state.identity, pairing::current_platform(), quic_port)
+            {
+                let _ = discovery::send_broadcast(&bsock, &packet);
+            }
+            // 收广播（1 秒窗口）
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while tokio::time::Instant::now() < deadline {
+                let lsock2 = match lsock.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let poll = tokio::task::spawn_blocking(move || {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    discovery::poll_announce(&lsock2, now)
+                })
+                .await;
+                match poll {
+                    Ok(Ok(Some(device))) => {
+                        let id = device.payload.device_id.clone();
+                        // 忽略自身广播
+                        if id == state.identity.device_id().to_string() {
+                            continue;
+                        }
+                        // 直连地址：广播源 IP + 载荷端口
+                        let addr = SocketAddr::new(device.source_ip, device.payload.quic_port);
+                        state
+                            .discovered
+                            .lock()
+                            .unwrap()
+                            .insert(id.clone(), addr);
+                        // 入库（upsert，不自动信任）
+                        if let Ok(db) = state.db() {
+                            let _ = devices::upsert(
+                                &db,
+                                &id,
+                                &device.payload.display_name,
+                                &device.payload.platform,
+                            );
+                        }
+                        let _ = handle.emit(
+                            "device-discovered",
+                            serde_json::json!({
+                                "device_id": id,
+                                "display_name": device.payload.display_name,
+                                "platform": device.payload.platform,
+                            }),
+                        );
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => tracing::debug!("发现轮询错误: {e}"),
+                    Err(e) => tracing::debug!("发现任务错误: {e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    /// 连接接受循环：按 ALPN 分发 pairing / transfer。
+    async fn accept_loop(
+        handle: AppHandle,
+        state: Arc<AppState>,
+        manager: Arc<connectivity::ConnectionManager>,
+    ) {
+        let endpoint = manager.endpoint().clone();
+        loop {
+            let Some(incoming) = endpoint.accept().await else {
+                break;
+            };
+            let accepting = match incoming.accept() {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::debug!("入站连接握手失败: {e}");
+                    continue;
+                }
+            };
+            let state2 = state.clone();
+            let manager2 = manager.clone();
+            let handle2 = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let Ok(conn) = accepting.await else {
+                    return;
+                };
+                let alpn = conn.alpn().to_vec();
+                if alpn == pairing::PAIRING_ALPN {
+                    handle_pairing_conn(handle2, state2, manager2, conn).await;
+                } else if alpn == transora_core::TRANSFER_ALPN {
+                    handle_transfer_conn(handle2, state2, conn).await;
+                } else {
+                    tracing::debug!(alpn = ?alpn, "未知 ALPN，拒绝");
+                }
+            });
+        }
+    }
+
+    /// 配对请求处理（accept 侧）：验证码 → 响应 → 互信入库。
+    async fn handle_pairing_conn(
+        handle: AppHandle,
+        state: Arc<AppState>,
+        manager: Arc<connectivity::ConnectionManager>,
+        conn: iroh::endpoint::Connection,
+    ) {
+        let remote = conn.remote_id().to_string();
+        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+            return;
+        };
+        let Ok(req) = read_json::<pairing::PairRequest>(&mut recv).await else {
+            return;
+        };
+        let resp = manager.handle_pairing_request(&req);
+        let accepted = resp.accepted;
+        let _ = write_json(&mut send, &resp).await;
+        if accepted {
+            manager.finish_pairing();
+            // 对方入库并置为可信
+            if let Ok(db) = state.db() {
+                let _ = devices::upsert(&db, &remote, &req.display_name, &req.platform);
+                let _ = devices::set_trusted(&db, &remote, true);
+            }
+            let _ = handle.emit(
+                "device-paired",
+                serde_json::json!({
+                    "device_id": remote,
+                    "display_name": req.display_name,
+                }),
+            );
+        }
+    }
+
+    /// 传输请求（accept 侧）：manifest → UI 确认 → 接收落盘 → 结果入库。
+    async fn handle_transfer_conn(
+        handle: AppHandle,
+        state: Arc<AppState>,
+        conn: iroh::endpoint::Connection,
+    ) {
+        let remote = conn.remote_id().to_string();
+        let receive_dir = state.receive_dir.lock().unwrap().clone();
+        let (request_id, rx) = {
+            let (tx, rx) = oneshot::channel();
+            let id = state.next_request_id.fetch_add(1, Ordering::SeqCst);
+            state.pending_requests.lock().unwrap().insert(id, tx);
+            (id, rx)
+        };
+        // manifest 捕获（入库用）
+        let captured = Arc::new(Mutex::new(None::<Arc<TransferManifest>>));
+        let captured2 = captured.clone();
+        let handle_for_decide = handle.clone();
+        let state_for_decide = state.clone();
+        let remote_for_decide = remote.clone();
+        let decide = move |manifest: Arc<TransferManifest>| {
+            let state = state_for_decide.clone();
+            let captured = captured2.clone();
+            let handle = handle_for_decide.clone();
+            let remote = remote_for_decide.clone();
+            Box::pin(async move {
+                *captured.lock().unwrap() = Some(manifest.clone());
+                let total: u64 = manifest.files.iter().map(|f| f.size).sum();
+                tracing::info!(request_id, remote = %remote, task = %manifest.task_id, "收到传输请求，等待用户决定");
+                let _ = handle.emit(
+                    "incoming-request",
+                    serde_json::json!({
+                        "request_id": request_id,
+                        "remote_device_id": remote,
+                        "task_id": manifest.task_id,
+                        "files": manifest.files.iter().map(|f| serde_json::json!({
+                            "name": f.name, "size": f.size,
+                        })).collect::<Vec<_>>(),
+                        "total_bytes": total,
+                    }),
+                );
+                // 等待用户决定（60 秒超时默认拒绝）
+                let decision = tokio::time::timeout(REQUEST_TIMEOUT, rx).await;
+                tracing::info!(request_id, ?decision, "接收请求决策结果");
+                matches!(decision, Ok(Ok(true)))
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        };
+
+        let result = connectivity::transfer::run_recv(&conn, &receive_dir, decide).await;
+        state.pending_requests.lock().unwrap().remove(&request_id);
+        match result {
+            Ok((outcome, _received)) => {
+                // 入库（接收历史；文件信息来自 manifest）
+                let manifest_files = captured
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|m| m.files.clone())
+                    .unwrap_or_default();
+                if let Ok(db) = state.db() {
+                    let records: Vec<transfers::FileRecord> = manifest_files
+                        .iter()
+                        .map(|f| transfers::FileRecord {
+                            name: f.name.clone(),
+                            size: f.size,
+                            sha256: f.sha256.clone(),
+                        })
+                        .collect();
+                    let _ = transfers::record_task(
+                        &db,
+                        &outcome.task_id,
+                        "recv",
+                        &remote,
+                        "远端设备",
+                        &records,
+                    );
+                    let _ =
+                        transfers::finish_task(&db, &outcome.task_id, true, None, "lan_direct");
+                }
+                let _ = handle.emit(
+                    "transfer-done",
+                    serde_json::json!({
+                        "task_id": outcome.task_id,
+                        "direction": "recv",
+                        "ok": true,
+                    }),
+                );
+            }
+            Err(e) => {
+                tracing::info!(remote = %remote, error = %e, "传输失败或被拒绝");
+                // 有 manifest 时也要记录失败历史
+                if let Some(m) = captured.lock().unwrap().as_ref() {
+                    if let Ok(db) = state.db() {
+                        let records: Vec<transfers::FileRecord> = m
+                            .files
+                            .iter()
+                            .map(|f| transfers::FileRecord {
+                                name: f.name.clone(),
+                                size: f.size,
+                                sha256: f.sha256.clone(),
+                            })
+                            .collect();
+                        let _ = transfers::record_task(
+                            &db,
+                            &m.task_id,
+                            "recv",
+                            &remote,
+                            "远端设备",
+                            &records,
+                        );
+                        let _ =
+                            transfers::finish_task(&db, &m.task_id, false, Some(&e), "lan_direct");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn read_json<T: serde::de::DeserializeOwned>(
+        recv: &mut iroh::endpoint::RecvStream,
+    ) -> CoreResult<T> {
+        let mut len_buf = [0u8; 4];
+        recv.read_exact(&mut len_buf)
+            .await
+            .map_err(|e| TransoraError::Connection(format!("{e}")))?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > 1 << 20 {
+            return Err(TransoraError::Protocol("消息超长".into()));
+        }
+        let mut buf = vec![0u8; len];
+        recv.read_exact(&mut buf)
+            .await
+            .map_err(|e| TransoraError::Connection(format!("{e}")))?;
+        serde_json::from_slice(&buf)
+            .map_err(|e| TransoraError::Protocol(format!("消息解析失败: {e}")))
+    }
+
+    async fn write_json<T: serde::Serialize>(
+        send: &mut iroh::endpoint::SendStream,
+        value: &T,
+    ) -> CoreResult<()> {
+        let body = serde_json::to_vec(value)
+            .map_err(|e| TransoraError::Protocol(e.to_string()))?;
+        send.write_all(&(body.len() as u32).to_be_bytes())
+            .await
+            .map_err(|e| TransoraError::Connection(format!("{e}")))?;
+        send.write_all(&body)
+            .await
+            .map_err(|e| TransoraError::Connection(format!("{e}")))?;
+        Ok(())
+    }
+
+    // ===================== Tauri 命令 =====================
+
+    /// 设备身份信息。
     #[tauri::command]
-    fn get_receive_dir(state: tauri::State<AppState>) -> String {
-        state.receive_dir.display().to_string()
+    fn get_identity(state: tauri::State<'_, Arc<AppState>>) -> IdentityInfo {
+        let s = state.inner();
+        IdentityInfo {
+            device_id: s.identity.device_id().to_string(),
+            display_name: s.identity.display_name().to_string(),
+            fingerprint: s.identity.fingerprint(),
+            protocol_version: transora_core::PROTOCOL_VERSION,
+        }
+    }
+
+    /// 接收目录。
+    #[tauri::command]
+    fn get_receive_dir(state: tauri::State<'_, Arc<AppState>>) -> String {
+        state
+            .inner()
+            .receive_dir
+            .lock()
+            .unwrap()
+            .display()
+            .to_string()
+    }
+
+    /// 修改接收目录。
+    #[tauri::command]
+    fn set_receive_dir(state: tauri::State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
+        let p = PathBuf::from(&path);
+        std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+        *state.inner().receive_dir.lock().unwrap() = p;
+        Ok(())
+    }
+
+    /// 网络状态（UI 顶部展示）。
+    #[tauri::command]
+    fn network_status(state: tauri::State<'_, Arc<AppState>>) -> serde_json::Value {
+        let s = state.inner();
+        let ep = s.manager.endpoint();
+        serde_json::json!({
+            "endpoint_id": s.identity.device_id().to_string(),
+            "direct_addrs": ep.addr().ip_addrs().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "relay_urls": ep.addr().relay_urls().map(|u| u.to_string()).collect::<Vec<_>>(),
+        })
+    }
+
+    /// 已知设备列表。
+    #[tauri::command]
+    fn list_devices(
+        state: tauri::State<'_, Arc<AppState>>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        devices::list(&db)
+            .map(|v| {
+                v.into_iter()
+                    .map(|d| {
+                        serde_json::json!({
+                            "device_id": d.device_id,
+                            "display_name": d.display_name,
+                            "platform": d.platform,
+                            "trusted": d.trusted,
+                            "last_seen_at": d.last_seen_at,
+                        })
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// 发起配对：生成展示码。
+    #[tauri::command]
+    fn start_pairing(state: tauri::State<'_, Arc<AppState>>) -> serde_json::Value {
+        let code = state.inner().manager.start_pairing();
+        serde_json::json!({ "code": code.as_str() })
+    }
+
+    /// 作为请求方发起配对：连接对端，提交看到的码。
+    #[tauri::command]
+    async fn pair_with(
+        state: tauri::State<'_, Arc<AppState>>,
+        device_id: String,
+        code: String,
+    ) -> Result<serde_json::Value, String> {
+        let s = state.inner().clone();
+        let remote: iroh::EndpointId = device_id
+            .parse()
+            .map_err(|_| format!("设备 ID 非法: {device_id}"))?;
+        let addr_ip = s.discovered.lock().unwrap().get(&device_id).copied();
+        let mut addrs = Vec::new();
+        if let Some(sa) = addr_ip {
+            addrs.push(iroh::TransportAddr::Ip(sa));
+        }
+        let addr = iroh::EndpointAddr::from_parts(remote, addrs);
+        let conn = s
+            .manager
+            .endpoint()
+            .connect(addr, pairing::PAIRING_ALPN)
+            .await
+            .map_err(|e| format!("连接失败: {e}"))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("打开流失败: {e}"))?;
+        let req = pairing::PairRequest {
+            code,
+            display_name: s.identity.display_name().to_string(),
+            platform: pairing::current_platform().to_string(),
+        };
+        write_json(&mut send, &req).await.map_err(|e| e.to_string())?;
+        let resp: pairing::PairResponse = read_json(&mut recv).await.map_err(|e| e.to_string())?;
+        if resp.accepted {
+            let db = s.db().map_err(|e| e.to_string())?;
+            devices::upsert(&db, &device_id, &resp.display_name, &resp.platform)
+                .map_err(|e| e.to_string())?;
+            devices::set_trusted(&db, &device_id, true).map_err(|e| e.to_string())?;
+        }
+        Ok(serde_json::json!({
+            "accepted": resp.accepted,
+            "reason": resp.reason,
+            "display_name": resp.display_name,
+        }))
+    }
+
+    /// 发送文件到指定设备。
+    #[tauri::command]
+    async fn send_files(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, Arc<AppState>>,
+        device_id: String,
+        paths: Vec<String>,
+    ) -> Result<serde_json::Value, String> {
+        let s = state.inner().clone();
+        let remote: iroh::EndpointId = device_id
+            .parse()
+            .map_err(|_| format!("设备 ID 非法: {device_id}"))?;
+        let addr_ip = s.discovered.lock().unwrap().get(&device_id).copied();
+        let mut addrs = Vec::new();
+        if let Some(sa) = addr_ip {
+            addrs.push(iroh::TransportAddr::Ip(sa));
+        }
+        let addr = iroh::EndpointAddr::from_parts(remote, addrs);
+        let task_id = format!(
+            "t-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let files: Vec<(PathBuf, String)> = paths
+            .iter()
+            .map(|p| {
+                let pb = PathBuf::from(p);
+                let name = pb
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unnamed")
+                    .to_string();
+                (pb, name)
+            })
+            .collect();
+
+        // 预建历史记录（发送前；SHA-256 在会话内完成）
+        {
+            let db = s.db().map_err(|e| e.to_string())?;
+            let records: Vec<transfers::FileRecord> = files
+                .iter()
+                .map(|(p, name)| {
+                    let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                    transfers::FileRecord {
+                        name: name.clone(),
+                        size,
+                        sha256: String::new(),
+                    }
+                })
+                .collect();
+            let _ = transfers::record_task(&db, &task_id, "send", &device_id, "远端设备", &records);
+        }
+
+        let handle = app.clone();
+        let handle_for_progress = handle.clone();
+        let s2 = s.clone();
+        let task_id2 = task_id.clone();
+        let conn = s
+            .manager
+            .endpoint()
+            .connect(addr, transora_core::TRANSFER_ALPN)
+            .await
+            .map_err(|e| format!("连接失败: {e}"))?;
+        let result = connectivity::transfer::run_send(&conn, &task_id2, files, move |p| {
+            let _ = handle_for_progress.emit(
+                "transfer-progress",
+                serde_json::json!({
+                    "task_id": p.task_id,
+                    "file_index": p.file_index,
+                    "file_name": p.file_name,
+                    "total_files": p.total_files,
+                    "total_bytes": p.total_bytes,
+                    "done_bytes": p.done_bytes,
+                }),
+            );
+        })
+        .await;
+
+        match result {
+            Ok(outcome) => {
+                let db = s2.db().map_err(|e| e.to_string())?;
+                let _ = transfers::finish_task(
+                    &db,
+                    &outcome.task_id,
+                    outcome.verified,
+                    None,
+                    "lan_direct",
+                );
+                let _ = handle.emit(
+                    "transfer-done",
+                    serde_json::json!({
+                        "task_id": outcome.task_id,
+                        "direction": "send",
+                        "ok": outcome.verified,
+                    }),
+                );
+                Ok(serde_json::json!({ "verified": outcome.verified }))
+            }
+            Err(e) => {
+                let db = s2.db().map_err(|e2| e2.to_string())?;
+                let _ = transfers::finish_task(&db, &task_id, false, Some(&e), "lan_direct");
+                let _ = handle.emit(
+                    "transfer-done",
+                    serde_json::json!({
+                        "task_id": task_id,
+                        "direction": "send",
+                        "ok": false,
+                        "error": e.to_string(),
+                    }),
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// 用户对接收请求的响应。
+    #[tauri::command]
+    fn respond_request(
+        state: tauri::State<'_, Arc<AppState>>,
+        request_id: u32,
+        accept: bool,
+    ) -> Result<(), String> {
+        if let Some(tx) = state
+            .inner()
+            .pending_requests
+            .lock()
+            .unwrap()
+            .remove(&request_id)
+        {
+            let _ = tx.send(accept);
+            Ok(())
+        } else {
+            Err("请求不存在或已超时".into())
+        }
+    }
+
+    /// 传输历史。
+    #[tauri::command]
+    fn list_transfers(
+        state: tauri::State<'_, Arc<AppState>>,
+        limit: Option<u32>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        transfers::list_recent(&db, limit.unwrap_or(50).max(1) as usize).map_err(|e| e.to_string())
     }
 }

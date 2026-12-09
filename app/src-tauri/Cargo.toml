@@ -1,0 +1,27 @@
+[package]
+name = "transora-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Transora 桌面壳（Tauri 2）：桥接 transora-core 与 UI"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+transora-core = { path = "../crates/transora-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-clipboard-manager = "2"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+iroh.workspace = true
+directories = "6"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

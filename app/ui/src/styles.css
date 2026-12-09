@@ -1,0 +1,163 @@
+/* Transora 视觉规范（06_UX_UI_BRAND.md）：
+   主色深海军蓝/科技蓝，青紫渐变仅作点缀；信息层级清晰、留白充足。 */
+
+:root {
+  --navy-deep: #0b2545;
+  --navy: #13315c;
+  --tech-blue: #2f6fed;
+  --teal: #3fb8af;
+  --purple: #7b6cf6;
+  --bg: #f5f7fb;
+  --card: #ffffff;
+  --text: #1c2b3a;
+  --text-muted: #5b6b7c;
+  --border: #e3e9f2;
+  --radius: 12px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+/* 顶部栏 */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 20px;
+  background: linear-gradient(120deg, var(--navy-deep), var(--navy) 60%, #1b3a6b);
+  color: #fff;
+}
+
+.brand-name {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+}
+
+.brand-slogan {
+  margin-left: 10px;
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+.device {
+  text-align: right;
+  line-height: 1.4;
+}
+
+.device-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.device-fingerprint {
+  display: block;
+  font-size: 11px;
+  font-family: Consolas, monospace;
+  opacity: 0.65;
+}
+
+/* 主体 */
+.content {
+  flex: 1;
+  padding: 20px;
+  overflow-y: auto;
+}
+
+.dropzone {
+  border: 2px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  padding: 40px 20px;
+  text-align: center;
+  transition: border-color 0.15s ease;
+}
+
+.dropzone:hover {
+  border-color: var(--tech-blue);
+}
+
+.dropzone h2 {
+  margin: 8px 0 4px;
+  font-size: 17px;
+}
+
+.dropzone p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.capypy-placeholder {
+  font-size: 44px;
+  line-height: 1;
+}
+
+.status-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin-top: 16px;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+}
+
+.card h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: var(--navy);
+}
+
+.muted {
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.dev-note {
+  color: var(--teal);
+  font-size: 12px;
+}
+
+.error-banner {
+  background: #fdecea;
+  border: 1px solid #f5c6c0;
+  color: #8c2f24;
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+
+/* 底部 */
+.footer {
+  padding: 10px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

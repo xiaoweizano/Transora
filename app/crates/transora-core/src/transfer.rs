@@ -1,0 +1,241 @@
+//! 传输任务核心：与网络解耦的落盘/校验逻辑与任务状态机。
+//!
+//! 设计（来自 Spike A/D/E 结论）：
+//! - 落盘：目标目录内 `.part` 临时文件 → 流式 SHA-256 → 校验通过 → 原子 rename；
+//! - 校验失败必须删除临时文件且不得标记成功（产品红线）；
+//! - 网络流抽象为 `std::io::Read`，iroh/noq 流由调用方适配（core 不依赖网络类型）；
+//! - V1.0 吞吐策略：单流顺序 + 1 MiB 缓冲；写入/校验流水线化列 V1.5。
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{Result, TransoraError};
+use crate::paths::safe_target_path;
+use crate::protocol::{Manifest, ManifestFile};
+
+/// 接收缓冲区（1 MiB，Spike F 基线下的合理起点；调优列 V1.5）。
+pub const RECV_BUF_SIZE: usize = 1024 * 1024;
+
+/// 传输任务状态机（本地展示语义，与 transfers.status 列一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Pending,
+    Connecting,
+    Active,
+    Verifying,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Connecting => "connecting",
+            Self::Active => "active",
+            Self::Verifying => "verifying",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// 接收单个文件：从 `read` 流式读取 `file.size` 字节，校验后原子落盘。
+///
+/// 返回实际 SHA-256 hex。任何失败：删除 `.part`，返回错误，不得标记成功。
+pub fn receive_file(
+    mut read: impl Read,
+    file: &ManifestFile,
+    base_dir: &Path,
+) -> Result<std::path::PathBuf> {
+    let target = safe_target_path(base_dir, &file.name)?;
+    let part_path = part_file_path(&target);
+
+    let mut hasher = Sha256::new();
+    // WriteFile 兜底：失败时清理临时文件
+    let write_result = (|| -> Result<()> {
+        use std::io::Write;
+        let mut out = std::fs::File::create(&part_path)?;
+        let mut remaining = file.size;
+        let mut buf = vec![0u8; RECV_BUF_SIZE.min(file.size.max(1) as usize)];
+        while remaining > 0 {
+            let want = buf.len().min(remaining as usize);
+            // 网络流 EOF 早于 manifest 声明的 size → 数据不完整
+            let n = read_full(&mut read, &mut buf[..want])?;
+            if n == 0 {
+                return Err(TransoraError::Protocol(format!(
+                    "数据流提前结束: {}",
+                    file.name
+                )));
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+            remaining -= n as u64;
+        }
+        out.flush()?;
+        out.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(e);
+    }
+
+    let got = hex::encode(hasher.finalize());
+    if got != file.sha256 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(TransoraError::IntegrityMismatch {
+            expected: file.sha256.clone(),
+            actual: got,
+        });
+    }
+
+    // 原子替换（Windows: MOVEFILE_REPLACE_EXISTING，Spike D 已验证）
+    std::fs::rename(&part_path, &target)?;
+    Ok(target)
+}
+
+/// 从 read 读满 `buf`（可少读但只有 EOF 时），返回读取字节数；EOF 且未读到任何字节返回 0。
+fn read_full(read: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match read.read(&mut buf[filled..]) {
+            Ok(0) => break, // EOF
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(TransoraError::Io(e)),
+        }
+    }
+    Ok(filled)
+}
+
+/// `.part` 临时文件路径。并行任务的文件名冲突防护：附加任务 ID 前缀由调用方保证
+///（当前 V1.0 单任务串行；并发列入 V1.5）。
+fn part_file_path(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    target.with_file_name(name)
+}
+
+/// 发送端准备：为本地文件列表计算 manifest（SHA-256 + size）。
+///
+/// 名字取自路径末段（或相对名），发送前在本机完成哈希。
+pub struct Sender;
+
+impl Sender {
+    pub fn build_manifest(
+        task_id: &str,
+        files: &[(PathBuf, String)],
+    ) -> Result<Manifest> {
+        let mut out = Vec::with_capacity(files.len());
+        for (path, rel_name) in files {
+            let meta = std::fs::metadata(path)?;
+            if !meta.is_file() {
+                return Err(TransoraError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("不是常规文件: {}", path.display()),
+                )));
+            }
+            crate::paths::validate_relative_name(rel_name)?;
+            let mut hasher = Sha256::new();
+            let mut f = std::fs::File::open(path)?;
+            std::io::copy(&mut hasher, &mut f)?;
+            out.push(ManifestFile {
+                name: rel_name.clone(),
+                size: meta.len(),
+                sha256: hex::encode(hasher.finalize()),
+            });
+        }
+        Ok(Manifest {
+            protocol_version: crate::PROTOCOL_VERSION,
+            task_id: task_id.to_string(),
+            files: out,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn mk(name: &str, content: &[u8]) -> ManifestFile {
+        use sha2::Digest as _;
+        ManifestFile {
+            name: name.into(),
+            size: content.len() as u64,
+            sha256: hex::encode(Sha256::digest(content)),
+        }
+    }
+
+    #[test]
+    fn receive_file_roundtrip_and_verify() {
+        let base = tempfile::tempdir().unwrap();
+        let content = b"hello transora \xe4\xb8\xad\xe6\x96\x87 \xf0\x9f\xab\xab";
+        let meta = mk("out/hello.txt", content);
+        let path = receive_file(Cursor::new(content.to_vec()), &meta, base.path()).unwrap();
+        assert!(path.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), content);
+        // 临时文件已消失
+        assert!(!part_file_path(&path).exists());
+    }
+
+    #[test]
+    fn receive_file_rejects_hash_mismatch_and_cleans_up() {
+        let base = tempfile::tempdir().unwrap();
+        let mut meta = mk("bad.txt", b"abcdef");
+        meta.sha256 = hex::encode([0xEE; 32]);
+        assert!(receive_file(Cursor::new(b"abcdef".to_vec()), &meta, base.path()).is_err());
+        // 不留下临时文件，也不落正式文件
+        let leftovers: Vec<_> = std::fs::read_dir(base.path()).unwrap().collect();
+        assert!(leftovers.is_empty(), "校验失败必须清理临时文件");
+    }
+
+    #[test]
+    fn receive_file_rejects_truncated_stream() {
+        let base = tempfile::tempdir().unwrap();
+        let meta = mk("trunc.bin", b"0123456789");
+        assert!(receive_file(Cursor::new(b"01234".to_vec()), &meta, base.path()).is_err());
+    }
+
+    #[test]
+    fn receive_file_overwrites_existing_target() {
+        let base = tempfile::tempdir().unwrap();
+        let old = base.path().join("over.bin");
+        std::fs::write(&old, b"old").unwrap();
+        let meta = mk("over.bin", b"new");
+        receive_file(Cursor::new(b"new".to_vec()), &meta, base.path()).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"new");
+    }
+
+    #[test]
+    fn receive_file_rejects_unsafe_name() {
+        let base = tempfile::tempdir().unwrap();
+        let meta = mk("../escape.txt", b"x");
+        assert!(receive_file(Cursor::new(b"x".to_vec()), &meta, base.path()).is_err());
+    }
+
+    #[test]
+    fn task_status_names_match_db_values() {
+        assert_eq!(TaskStatus::Done.as_str(), "done");
+        assert_eq!(TaskStatus::Failed.as_str(), "failed");
+    }
+
+    #[test]
+    fn sender_manifest_hashes_correctly() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("data.bin");
+        std::fs::write(&f, b"payload").unwrap();
+        let manifest = Sender::build_manifest("t1", &[(f.clone(), "data.bin".into())]).unwrap();
+        assert_eq!(manifest.files.len(), 1);
+        assert_eq!(manifest.files[0].size, 7);
+        assert_eq!(manifest.files[0].sha256, hex::encode(Sha256::digest(b"payload")));
+    }
+}

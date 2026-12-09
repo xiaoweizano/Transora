@@ -1,0 +1,21 @@
+[package]
+name = "transora-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Transora 核心逻辑：设备身份、连接、传输任务、本地存储（平台无关，供桌面/移动复用）"
+
+[dependencies]
+iroh.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rusqlite.workspace = true
+tracing.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

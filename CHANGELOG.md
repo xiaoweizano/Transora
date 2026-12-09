@@ -27,3 +27,15 @@
 ### V1.0 收尾（commit dca5bfe）
 - 系统托盘驻留（可配置）、单实例锁、拖放发送
 - clippy `-D warnings` 零警告
+
+### V1.1 Spike B（commit 85b927e）
+- iroh wasm 构建 spike；企业 DLP（Cobra DocGuard）阻塞 clang 读源文件
+- CI 增加 wasm-browser-spike job（Linux 无 DLP）
+
+### V1.0 计划内补强（commit f8efe77）
+- 文件夹递归发送（目录结构保留、符号链接拒绝）
+- 迁移 v3：发送路径持久化（重试跨会话）
+- 日志脱敏：错误日志仅输出种类（文件名/路径不出日志）
+- 协议文档 `docs/protocol.md`（v1 正式化）
+- V1.0 验收自查表（09 逐项对照）
+- README 更新、deny.toml（许可证合规，CI 执行）

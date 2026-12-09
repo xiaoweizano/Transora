@@ -376,6 +376,46 @@ body {
   background: var(--card);
 }
 
+/* 设置区 */
+.settings {
+  margin-top: 8px;
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  font-size: 13px;
+}
+
+.setting-inline {
+  display: flex;
+  gap: 8px;
+  flex: 1;
+  max-width: 460px;
+}
+
+.setting-inline input {
+  flex: 1;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 6px;
+}
+
+.resume-note {
+  color: var(--tech-blue);
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;

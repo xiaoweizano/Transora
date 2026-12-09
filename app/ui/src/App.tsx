@@ -24,6 +24,7 @@ interface IncomingRequest {
   task_id: string;
   files: { name: string; size: number }[];
   total_bytes: number;
+  resumed_bytes: number;
 }
 
 interface ProgressEvent {
@@ -33,6 +34,7 @@ interface ProgressEvent {
   total_files: number;
   total_bytes: number;
   done_bytes: number;
+  resumed: number;
 }
 
 interface TransferDone {
@@ -75,6 +77,9 @@ export default function App() {
   const [progress, setProgress] = useState<ProgressEvent | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
+  const [relayUrl, setRelayUrl] = useState<string>("");
+  const [discoveryOn, setDiscoveryOn] = useState<boolean>(true);
+  const [showSettings, setShowSettings] = useState<boolean>(false);
   const unlisteners = useRef<UnlistenFn[]>([]);
 
   const refreshDevices = () =>
@@ -85,6 +90,9 @@ export default function App() {
   useEffect(() => {
     invoke<IdentityInfo>("get_identity").then(setIdentity).catch(() => {});
     invoke<string>("get_receive_dir").then(setReceiveDir).catch(() => {});
+    invoke<string>("get_relay_url")
+      .then((v) => setRelayUrl(v ?? ""))
+      .catch(() => {});
     refreshDevices();
     refreshHistory();
 
@@ -157,6 +165,48 @@ export default function App() {
       setToast({ ok: false, text: `发送失败：${String(e)}` });
       setTimeout(() => setToast(null), 6000);
     }
+  };
+
+  const retryTask = async (taskId: string, direction: string) => {
+    if (!selectedTarget) {
+      setToast({ ok: false, text: "请先选择目标设备" });
+      return;
+    }
+    try {
+      const paths = await invoke<string[]>("get_retry_paths", { taskId });
+      await invoke("send_files", { deviceId: selectedTarget, paths, taskId });
+    } catch (e) {
+      setToast({
+        ok: false,
+        text: direction === "recv" ? "接收任务需由发送方重试" : `重试失败：${String(e)}`,
+      });
+      setTimeout(() => setToast(null), 6000);
+    }
+  };
+
+  const cancelTask = async (taskId: string) => {
+    try {
+      await invoke("cancel_transfer", { taskId });
+      setToast({ ok: true, text: "已取消（接收方保留进度，重试可续传）" });
+      setTimeout(() => setToast(null), 5000);
+    } catch (e) {
+      setToast({ ok: false, text: String(e) });
+      setTimeout(() => setToast(null), 5000);
+    }
+  };
+
+  const saveRelay = async () => {
+    await invoke("set_relay_url", { url: relayUrl });
+    setToast({ ok: true, text: "Relay 配置已保存，重启应用后生效" });
+    setTimeout(() => setToast(null), 6000);
+  };
+
+  const toggleDiscovery = async () => {
+    const next = !discoveryOn;
+    await invoke("set_discovery_enabled", { enabled: next });
+    setDiscoveryOn(next);
+    setToast({ ok: true, text: next ? "局域网发现已开启" : "局域网发现已关闭" });
+    setTimeout(() => setToast(null), 4000);
   };
 
   const respond = async (accept: boolean) => {
@@ -269,10 +319,20 @@ export default function App() {
                   }}
                 />
               </div>
-              <span className="muted">
-                {progress.file_name} · {fmtBytes(progress.done_bytes)} /{" "}
-                {fmtBytes(progress.total_bytes)}
-              </span>
+              <div className="progress-meta">
+                <span className="muted">
+                  {progress.file_name} · {fmtBytes(progress.done_bytes)} /{" "}
+                  {fmtBytes(progress.total_bytes)}
+                  {progress.resumed > 0 &&
+                    `（续传 ${fmtBytes(progress.resumed)}）`}
+                </span>
+                <button
+                  className="btn-small"
+                  onClick={() => cancelTask(progress.task_id)}
+                >
+                  取消
+                </button>
+              </div>
             </div>
           )}
         </section>
@@ -304,10 +364,55 @@ export default function App() {
                       ? "失败"
                       : "进行中"}
                 </span>
+                {h.status === "failed" && h.direction === "send" && (
+                  <button
+                    className="btn-small"
+                    onClick={() => retryTask(h.task_id, h.direction)}
+                    title="重试（自动续传接收方已收到的部分）"
+                  >
+                    重试
+                  </button>
+                )}
               </li>
             ))}
             {history.length === 0 && <li className="muted">暂无传输记录</li>}
           </ul>
+        </section>
+
+        {/* 设置 */}
+        <section className="card">
+          <div className="card-head">
+            <h3>设置</h3>
+            <button className="btn-small" onClick={() => setShowSettings(!showSettings)}>
+              {showSettings ? "收起" : "展开"}
+            </button>
+          </div>
+          {showSettings && (
+            <div className="settings">
+              <div className="setting-row">
+                <span>局域网发现</span>
+                <button className="btn-small" onClick={toggleDiscovery}>
+                  {discoveryOn ? "开启中 · 点击关闭" : "已关闭 · 点击开启"}
+                </button>
+              </div>
+              <div className="setting-row">
+                <span>加密中继（Relay）</span>
+                <div className="setting-inline">
+                  <input
+                    placeholder="http://relay.example.com（留空=仅局域网）"
+                    value={relayUrl}
+                    onChange={(e) => setRelayUrl(e.target.value)}
+                  />
+                  <button className="btn-small" onClick={saveRelay}>
+                    保存
+                  </button>
+                </div>
+              </div>
+              <p className="muted">
+                Relay 用于跨网络兜底转发（只转发加密流量）。修改后需重启生效。
+              </p>
+            </div>
+          )}
         </section>
       </main>
 
@@ -328,6 +433,12 @@ export default function App() {
               ))}
             </ul>
             <p className="muted">保存到：{receiveDir}</p>
+            {incoming.resumed_bytes > 0 && (
+              <p className="muted resume-note">
+                检测到上次未完成的传输（已收 {fmtBytes(incoming.resumed_bytes)}），
+                接受后将自动续传。
+              </p>
+            )}
             <div className="modal-actions">
               <button className="btn-primary" onClick={() => respond(true)}>
                 接受

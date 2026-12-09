@@ -7,6 +7,7 @@
 //! 接收确认由调用方注入（`AcceptDecision` 回调），UI 弹窗/自动接收策略都
 //! 实现为回调，core 不关心交互形态。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -30,6 +31,8 @@ pub struct SessionProgress {
     pub total_files: usize,
     pub total_bytes: u64,
     pub done_bytes: u64,
+    /// 本次跳过（续传）的字节数
+    pub resumed: u64,
 }
 
 /// 发送任务结果。
@@ -64,25 +67,42 @@ pub async fn run_send(
         .map_err(|e| TransoraError::Connection(format!("打开流失败: {e}")))?;
     send_msg(&mut send, &ProtocolMessage::from_manifest(&manifest)).await?;
 
-    // 等待接收方决定
+    // 等待接收方决定（含续传进度）
     let ack = read_msg(&mut recv).await?;
-    match ack {
-        ProtocolMessage::Ack { accept: true, .. } => {}
-        ProtocolMessage::Ack { accept: false, reason } => {
+    let resume_map: HashMap<String, u64> = match &ack {
+        ProtocolMessage::Ack { accept: true, resume, .. } => resume
+            .iter()
+            .filter(|r| r.offset > 0)
+            .map(|r| (r.name.clone(), r.offset))
+            .collect(),
+        ProtocolMessage::Ack { accept: false, reason, .. } => {
             return Err(TransoraError::Rejected {
-                reason: reason.unwrap_or_else(|| "接收方拒绝".into()),
+                reason: reason
+                    .clone()
+                    .unwrap_or_else(|| "接收方拒绝".into()),
             });
         }
         other => return Err(TransoraError::Protocol(format!("期待 Ack, 收到 {other:?}"))),
-    }
+    };
 
-    // 逐文件发送
+    // 逐文件发送（有续传 offset 的文件 seek 跳过已收部分）
     let mut done_bytes: u64 = 0;
     for (i, (path, rel_name)) in files.iter().enumerate() {
         let meta = &manifest.files[i];
+        let skip = resume_map
+            .get(rel_name)
+            .copied()
+            .filter(|off| *off > 0 && *off < meta.size)
+            .unwrap_or(0);
+        use tokio::io::AsyncSeekExt;
         let mut fh = tokio::fs::File::open(path)
             .await
             .map_err(TransoraError::Io)?;
+        if skip > 0 {
+            fh.seek(std::io::SeekFrom::Start(skip))
+                .await
+                .map_err(TransoraError::Io)?;
+        }
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = tokio::io::AsyncReadExt::read(&mut fh, &mut buf)
@@ -102,7 +122,7 @@ pub async fn run_send(
             },
         )
         .await?;
-        done_bytes += meta.size;
+        done_bytes += meta.size - skip;
         on_progress(SessionProgress {
             task_id: task_id.to_string(),
             file_index: i,
@@ -111,6 +131,7 @@ pub async fn run_send(
             total_files: manifest.files.len(),
             total_bytes,
             done_bytes,
+            resumed: skip,
         });
     }
 
@@ -131,10 +152,12 @@ pub async fn run_send(
 /// 接收端：处理一次入站传输（已建立的 iroh 连接 + 已 accept_bi 的流）。
 ///
 /// 返回任务结果（verified 与否），同时把已接收文件清单返回给调用方入库。
+/// 重试同一 task_id 时自动续传：以接收目录内 `.part` 文件的实际大小为进度，
+/// Ack 携带 offset，发送端 seek 续传；接收端把已收字节重新喂入哈希保证全文件校验。
 pub async fn run_recv(
     conn: &iroh::endpoint::Connection,
     base_dir: &std::path::Path,
-    decide: impl FnOnce(Arc<TransferManifest>) -> futures_util_boxed::AcceptFuture,
+    decide: impl FnOnce(Arc<TransferManifest>, Vec<protocol::ResumeFile>) -> futures_util_boxed::AcceptFuture,
 ) -> Result<(TaskOutcome, Vec<String>)> {
     let (mut send, mut recv) = conn
         .accept_bi()
@@ -171,7 +194,15 @@ pub async fn run_recv(
         MAX_FILES_PER_TASK,
         MAX_SINGLE_FILE_BYTES,
     ) {
-        send_msg(&mut send, &ProtocolMessage::Ack { accept: false, reason: Some(e.to_string()) }).await?;
+        send_msg(
+            &mut send,
+            &ProtocolMessage::Ack {
+                accept: false,
+                reason: Some(e.to_string()),
+                resume: Vec::new(),
+            },
+        )
+        .await?;
         let _ = send.finish();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         return Err(e);
@@ -182,13 +213,32 @@ pub async fn run_recv(
         files: files.clone(),
     });
 
+    // 续传探测：每个文件的 .part 实际大小（损坏的超大 .part 视为 0 重收）
+    let resume: Vec<protocol::ResumeFile> = files
+        .iter()
+        .filter_map(|f| {
+            let part = part_path(base_dir, &f.name);
+            let size = std::fs::metadata(&part).ok()?.len();
+            (size > 0 && size < f.size).then(|| protocol::ResumeFile {
+                name: f.name.clone(),
+                offset: size,
+            })
+        })
+        .collect();
+    let resume_map: HashMap<String, u64> = resume
+        .iter()
+        .map(|r| (r.name.clone(), r.offset))
+        .collect();
+
     // 接收决策（UI 弹窗 / 策略）
-    let accepted = decide(manifest.clone()).await;    if !accepted {
+    let accepted = decide(manifest.clone(), resume.clone()).await;
+    if !accepted {
         send_msg(
             &mut send,
             &ProtocolMessage::Ack {
                 accept: false,
                 reason: Some("接收方拒绝了本次传输".into()),
+                resume: Vec::new(),
             },
         )
         .await?;
@@ -199,12 +249,21 @@ pub async fn run_recv(
             reason: "用户拒绝".into(),
         });
     }
-    send_msg(&mut send, &ProtocolMessage::Ack { accept: true, reason: None }).await?;
+    send_msg(
+        &mut send,
+        &ProtocolMessage::Ack {
+            accept: true,
+            reason: None,
+            resume,
+        },
+    )
+    .await?;
 
-    // 逐文件接收：以 FileDone 为分界
+    // 逐文件接收：以 FileDone 为分界（续传文件 append）
     let mut received = Vec::with_capacity(files.len());
     for f in &files {
-        match recv_one_file(&mut recv, f, base_dir).await {
+        let skip = resume_map.get(&f.name).copied().unwrap_or(0);
+        match recv_one_file(&mut recv, f, base_dir, skip).await {
             Ok(path) => received.push(path.display().to_string()),
             Err(e) => {
                 // 失败也必须回执 TaskResult（verified=false），不得悬挂
@@ -242,14 +301,29 @@ pub async fn run_recv(
     ))
 }
 
+/// `.part` 临时文件路径（与 manifest 相对名对应，仍在接收目录内）。
+fn part_path(base_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let target = base_dir.join(name);
+    target.with_extension({
+        let mut s = target
+            .extension()
+            .map(|e| e.to_os_string())
+            .unwrap_or_default();
+        s.push(".part");
+        s
+    })
+}
+
 /// 接收单个文件（协议流读取 + FileDone 校验边界）。
+///
+/// `skip > 0` 时为续传：先把本地 `.part` 的前 skip 字节重新喂入哈希
+/// （磁盘顺序读，Spike D 实测 ~3 GB/s），再以 append 接收后续字节。
 async fn recv_one_file(
     recv: &mut iroh::endpoint::RecvStream,
     f: &ManifestFile,
     base_dir: &std::path::Path,
+    skip: u64,
 ) -> Result<std::path::PathBuf> {
-    // 把 noq RecvStream 适配为 std Read：先读到内存受限缓冲（按 manifest size 分段）
-    // V1.0：直接按 size 用 read_exact 分块读取（不跨文件边界读）
     let target = crate::paths::safe_target_path(base_dir, &f.name)?;
     let part = target.with_extension({
         let mut s = target
@@ -262,10 +336,43 @@ async fn recv_one_file(
 
     let write_result = async {
         use sha2::Digest;
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut hasher = sha2::Sha256::new();
-        let mut out = tokio::fs::File::create(&part).await.map_err(TransoraError::Io)?;
-        let mut remaining = f.size;
+        // 续传：已收字节从磁盘重读进哈希（保证全文件一次哈希语义）
+        if skip > 0 {
+            let mut existing = tokio::fs::File::open(&part)
+                .await
+                .map_err(TransoraError::Io)?;
+            let mut fed: u64 = 0;
+            let mut buf = vec![0u8; 64 * 1024];
+            while fed < skip {
+                let want = buf.len().min((skip - fed) as usize);
+                let n = existing
+                    .read(&mut buf[..want])
+                    .await
+                    .map_err(TransoraError::Io)?;
+                if n == 0 {
+                    // .part 比探测时短（并发修改）：进度不可信，放弃续传
+                    return Err(TransoraError::Protocol(format!(
+                        "续传进度失效: {}",
+                        f.name
+                    )));
+                }
+                hasher.update(&buf[..n]);
+                fed += n as u64;
+            }
+            drop(existing);
+        }
+        let mut out = if skip > 0 {
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&part)
+                .await
+                .map_err(TransoraError::Io)?
+        } else {
+            tokio::fs::File::create(&part).await.map_err(TransoraError::Io)?
+        };
+        let mut remaining = f.size - skip;
         let mut buf = vec![0u8; 64 * 1024];
         while remaining > 0 {
             let want = buf.len().min(remaining as usize);

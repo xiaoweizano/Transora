@@ -30,25 +30,40 @@ pub struct ManifestFile {
     pub sha256: String,
 }
 
+/// 续传进度条目（接收端 → 发送端）。
+///
+/// offset 以接收端本地 `.part` 文件的实际大小为准（接收端自己测量，
+/// 不信任发送端声称的进度）；发送端据此 seek 续传。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResumeFile {
+    pub name: String,
+    pub offset: u64,
+}
+
 /// 协议消息。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "t", content = "v")]
 pub enum ProtocolMessage {
-    /// 发送端 → 接收端：传输清单
+    /// 发送端 → 接收端：传输清单（重试用同一 task_id 触发续传）
     Manifest {
         protocol_version: u32,
         task_id: String,
         files: Vec<ManifestFile>,
     },
-    /// 接收端 → 发送端：接受/拒绝
+    /// 接收端 → 发送端：接受/拒绝（accept 时携带各文件续传 offset）
     Ack {
         accept: bool,
         reason: Option<String>,
+        #[serde(default)]
+        resume: Vec<ResumeFile>,
     },
     /// 发送端 → 接收端：单个文件字节流结束（分界事件）
     FileDone { name: String },
     /// 接收端 → 发送端：任务结果（校验通过才允许 UI 标记成功）
-    TaskResult { verified: bool, reason: Option<String> },
+    TaskResult {
+        verified: bool,
+        reason: Option<String>,
+    },
 }
 
 /// manifest 数量/大小限制（V1.0 默认值，可由本地配置覆盖）。

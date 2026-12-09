@@ -43,6 +43,12 @@ pub mod app_lib {
         /// 接收确认等待表：request_id → 决定发送端
         pub pending_requests: Mutex<HashMap<u32, oneshot::Sender<bool>>>,
         pub next_request_id: AtomicU32,
+        /// 活跃发送任务：task_id → 连接句柄（取消用）
+        pub active_sends: Mutex<HashMap<String, iroh::endpoint::Connection>>,
+        /// 会话内发送文件路径：task_id → paths（重试用）
+        pub send_paths: Mutex<HashMap<String, Vec<String>>>,
+        /// 发现开关缓存（避免每秒读库）
+        pub discovery_enabled: std::sync::atomic::AtomicBool,
     }
 
     impl AppState {
@@ -123,6 +129,15 @@ pub mod app_lib {
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
                 let manager = Arc::new(manager);
                 let allow_list = DeviceAllowList::load_trusted(devices::trusted_ids(&db)?);
+                let discovery_enabled = db
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'discovery_enabled'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                    .map(|v| v != "false")
+                    .unwrap_or(true);
                 drop(db);
                 let _ = allow_list; // 会话准入列表（自动接收策略 V1.0 暂未启用，弹出确认）
 
@@ -135,6 +150,9 @@ pub mod app_lib {
                     discovered: Mutex::new(HashMap::new()),
                     pending_requests: Mutex::new(HashMap::new()),
                     next_request_id: AtomicU32::new(1),
+                    active_sends: Mutex::new(HashMap::new()),
+                    send_paths: Mutex::new(HashMap::new()),
+                    discovery_enabled: std::sync::atomic::AtomicBool::new(discovery_enabled),
                 });
                 app.manage(state.clone());
 
@@ -165,6 +183,11 @@ pub mod app_lib {
                 send_files,
                 respond_request,
                 list_transfers,
+                cancel_transfer,
+                get_retry_paths,
+                set_relay_url,
+                get_relay_url,
+                set_discovery_enabled,
             ])
             .run(tauri::generate_context!())
             .expect("Transora 启动失败");
@@ -190,6 +213,7 @@ pub mod app_lib {
     }
 
     /// 发现循环：周期广播自身 + 轮询收到的广播。
+    /// settings 中 `discovery_enabled=false` 时暂停（每轮重新检查）。
     async fn discovery_loop(handle: AppHandle, state: Arc<AppState>, quic_port: u16) {
         let bsock = match discovery::open_broadcast_socket() {
             Ok(s) => s,
@@ -206,6 +230,14 @@ pub mod app_lib {
             }
         };
         loop {
+            // 发现开关：关闭时跳过广播与接收（每轮重新检查）
+            if !state
+                .discovery_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
             // 广播自身
             if let Ok(packet) =
                 discovery::build_announce(&state.identity, pairing::current_platform(), quic_port)
@@ -359,7 +391,7 @@ pub mod app_lib {
         let handle_for_decide = handle.clone();
         let state_for_decide = state.clone();
         let remote_for_decide = remote.clone();
-        let decide = move |manifest: Arc<TransferManifest>| {
+        let decide = move |manifest: Arc<TransferManifest>, resume: Vec<transora_core::protocol::ResumeFile>| {
             let state = state_for_decide.clone();
             let captured = captured2.clone();
             let handle = handle_for_decide.clone();
@@ -367,6 +399,7 @@ pub mod app_lib {
             Box::pin(async move {
                 *captured.lock().unwrap() = Some(manifest.clone());
                 let total: u64 = manifest.files.iter().map(|f| f.size).sum();
+                let resumed_bytes: u64 = resume.iter().map(|r| r.offset).sum();
                 tracing::info!(request_id, remote = %remote, task = %manifest.task_id, "收到传输请求，等待用户决定");
                 let _ = handle.emit(
                     "incoming-request",
@@ -378,6 +411,7 @@ pub mod app_lib {
                             "name": f.name, "size": f.size,
                         })).collect::<Vec<_>>(),
                         "total_bytes": total,
+                        "resumed_bytes": resumed_bytes,
                     }),
                 );
                 // 等待用户决定（60 秒超时默认拒绝）
@@ -616,13 +650,14 @@ pub mod app_lib {
         }))
     }
 
-    /// 发送文件到指定设备。
+    /// 发送文件到指定设备。`task_id` 提供时重试原任务（触发接收端续传）。
     #[tauri::command]
     async fn send_files(
         app: tauri::AppHandle,
         state: tauri::State<'_, Arc<AppState>>,
         device_id: String,
         paths: Vec<String>,
+        task_id: Option<String>,
     ) -> Result<serde_json::Value, String> {
         let s = state.inner().clone();
         let remote: iroh::EndpointId = device_id
@@ -634,13 +669,15 @@ pub mod app_lib {
             addrs.push(iroh::TransportAddr::Ip(sa));
         }
         let addr = iroh::EndpointAddr::from_parts(remote, addrs);
-        let task_id = format!(
-            "t-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        );
+        let task_id = task_id.unwrap_or_else(|| {
+            format!(
+                "t-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            )
+        });
         let files: Vec<(PathBuf, String)> = paths
             .iter()
             .map(|p| {
@@ -681,6 +718,16 @@ pub mod app_lib {
             .connect(addr, transora_core::TRANSFER_ALPN)
             .await
             .map_err(|e| format!("连接失败: {e}"))?;
+        // 登记活跃任务（供取消），结束后移除
+        s.active_sends
+            .lock()
+            .unwrap()
+            .insert(task_id.clone(), conn.clone());
+        s.send_paths
+            .lock()
+            .unwrap()
+            .insert(task_id.clone(), paths.clone());
+        let state_for_cleanup = s.clone();
         let result = connectivity::transfer::run_send(&conn, &task_id2, files, move |p| {
             let _ = handle_for_progress.emit(
                 "transfer-progress",
@@ -691,10 +738,12 @@ pub mod app_lib {
                     "total_files": p.total_files,
                     "total_bytes": p.total_bytes,
                     "done_bytes": p.done_bytes,
+                    "resumed": p.resumed,
                 }),
             );
         })
         .await;
+        state_for_cleanup.active_sends.lock().unwrap().remove(&task_id);
 
         match result {
             Ok(outcome) => {
@@ -752,6 +801,88 @@ pub mod app_lib {
         } else {
             Err("请求不存在或已超时".into())
         }
+    }
+
+    /// 取消发送任务（关闭连接；接收端保留 `.part`，重试可续传）。
+    #[tauri::command]
+    fn cancel_transfer(
+        state: tauri::State<'_, Arc<AppState>>,
+        task_id: String,
+    ) -> Result<(), String> {
+        let conn = state
+            .inner()
+            .active_sends
+            .lock()
+            .unwrap()
+            .remove(&task_id);
+        match conn {
+            Some(conn) => {
+                conn.close(0u32.into(), b"cancelled");
+                Ok(())
+            }
+            None => Err("任务不存在或已结束".into()),
+        }
+    }
+
+    /// 会话内重试：取回原任务的文件路径（供 UI 直接重发）。
+    #[tauri::command]
+    fn get_retry_paths(
+        state: tauri::State<'_, Arc<AppState>>,
+        task_id: String,
+    ) -> Result<Vec<String>, String> {
+        state
+            .inner()
+            .send_paths
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .cloned()
+            .ok_or_else(|| "重试信息已过期（仅限本次会话内）".into())
+    }
+
+    /// 修改 Relay 地址（写入 settings；重启生效）。空字符串 = 禁用 Relay（仅局域网）。
+    #[tauri::command]
+    fn set_relay_url(state: tauri::State<'_, Arc<AppState>>, url: String) -> Result<(), String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        db.execute(
+            "INSERT INTO settings (key, value) VALUES ('relay_url', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![url.trim()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 当前 Relay 配置。
+    #[tauri::command]
+    fn get_relay_url(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        db.query_row(
+            "SELECT value FROM settings WHERE key = 'relay_url'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(|_| String::new())
+    }
+
+    /// 开关局域网发现（立即生效，无需重启）。
+    #[tauri::command]
+    fn set_discovery_enabled(
+        state: tauri::State<'_, Arc<AppState>>,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        db.execute(
+            "INSERT INTO settings (key, value) VALUES ('discovery_enabled', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![enabled.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+        state
+            .inner()
+            .discovery_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// 传输历史。

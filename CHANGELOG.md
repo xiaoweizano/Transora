@@ -72,6 +72,9 @@
 - 设备间传输切 v2（Tauri/FFI）；浏览器会话保持 v1
 - 100×1MiB：23.5 → 64.2 MiB/s（+173%）；v2 集成测试 4/4（并发/单文件/续传）
 
+### V2.0 预研：控制面设计稿
+- docs/design/control-plane.md：领域模型/API/策略执行模型/认证/部署/非目标（未实现）
+
 ### V1.2 Spike C（UniFFI）
 - uniffi 0.33 proc-macro 导出：身份/路径校验/协议编码/结构化错误，Windows 编译通过
 - Kotlin 绑定生成被 DLP 阻塞（askama 模板），CI `uniffi-android-spike` job 兜底

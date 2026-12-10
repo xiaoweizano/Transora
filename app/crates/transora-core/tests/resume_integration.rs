@@ -197,9 +197,9 @@ async fn interrupted_transfer_resumes_on_retry() {
     let base = tempfile::tempdir().unwrap();
     let src_dir = tempfile::tempdir().unwrap();
 
-    // 4 MiB 随机文件（保证有中间可中断量）
+    // 64 MiB 随机文件（流水线写缓冲 8MB：足够大以保证中断发生在传输中途）
     let src = src_dir.path().join("interrupted.bin");
-    let content = write_random_file(&src, 4 * 1024 * 1024);
+    let content = write_random_file(&src, 64 * 1024 * 1024);
     let _meta = manifest_for("interrupted.bin", &content);
     let task_id = "interrupt-retry-1";
 
@@ -237,7 +237,7 @@ async fn interrupted_transfer_resumes_on_retry() {
     // 避免中断发生在握手/manifest 阶段（那时还没有可续传进度）
     let part_probe = base.path().join("interrupted.bin.part");
     let mut saw_part = false;
-    for _ in 0..100 {
+    for _ in 0..500 {
         if part_probe.exists() {
             let sz = std::fs::metadata(&part_probe).unwrap().len();
             if sz > 0 {

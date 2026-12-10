@@ -60,6 +60,12 @@
 - TransferForegroundService（dataSync）：传输进度时启动、完成停止
 - 二维码：配对码卡片内嵌生成；扫码配对（ZXing）- 深链：transora:pair 自动配对、transora://join 提示浏览器
 
+### V1.5 性能 + V1.2 迭代
+- 接收端读/写流水线（channel 解耦 + 8MB BufWriter + 单次 sync）：512 MiB 36.3→60.1 MiB/s
+- FFI：cancel_transfer / get_retry_paths；transfer-done 事件携带接收路径
+- Android：进度取消按钮、接收文件保存到系统下载（MediaStore）、深链引用化
+- 中断集成测试改用 64MB 场景（适配流水线写缓冲）
+
 ### V1.2 Spike C（UniFFI）
 - uniffi 0.33 proc-macro 导出：身份/路径校验/协议编码/结构化错误，Windows 编译通过
 - Kotlin 绑定生成被 DLP 阻塞（askama 模板），CI `uniffi-android-spike` job 兜底

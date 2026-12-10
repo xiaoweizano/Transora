@@ -108,6 +108,8 @@ struct Inner {
     next_request: AtomicU32,
     events: Mutex<Vec<String>>,
     pairing: Mutex<pairing::PairingSession>,
+    active_sends: Mutex<HashMap<String, iroh::endpoint::Connection>>,
+    send_paths: Mutex<HashMap<String, Vec<String>>>,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -181,6 +183,8 @@ impl TransoraCore {
                 next_request: AtomicU32::new(1),
                 events: Mutex::new(Vec::new()),
                 pairing: Mutex::new(pairing::PairingSession::default()),
+                active_sends: Mutex::new(HashMap::new()),
+                send_paths: Mutex::new(HashMap::new()),
                 runtime,
             }),
         }))
@@ -380,6 +384,16 @@ impl TransoraCore {
             .map_err(|e| FfiError::Connection {
                 reason: format!("连接失败: {e}"),
             })?;
+        inner
+            .active_sends
+            .lock()
+            .unwrap()
+            .insert(task_id.clone(), conn.clone());
+        inner
+            .send_paths
+            .lock()
+            .unwrap()
+            .insert(task_id.clone(), paths.clone());
         let inner_ev = inner.clone();
         let result = connectivity::transfer::run_send(&conn, &task_id, files, move |p| {
             inner_ev.emit(
@@ -393,6 +407,7 @@ impl TransoraCore {
             );
         })
         .await;
+        inner.active_sends.lock().unwrap().remove(&task_id);
         match result {
             Ok(outcome) => {
                 let db = inner.db().map_err(FfiError::from)?;
@@ -450,6 +465,31 @@ impl TransoraCore {
         } else {
             false
         }
+    }
+
+    /// 取消发送任务（关闭连接；接收端保留 .part，重试可续传）。
+    pub fn cancel_transfer(&self, task_id: String) -> bool {
+        let conn = self.inner.active_sends.lock().unwrap().remove(&task_id);
+        match conn {
+            Some(conn) => {
+                conn.close(0u32.into(), b"cancelled");
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 取发送任务记录的源路径（重试用；去重保序）。
+    pub fn get_retry_paths(&self, task_id: String) -> Vec<String> {
+        let s = self.inner.clone();
+        if let Ok(db) = s.db() {
+            if let Ok(paths) = transfers::retry_paths(&db, &task_id) {
+                if !paths.is_empty() {
+                    return paths;
+                }
+            }
+        }
+        s.send_paths.lock().unwrap().get(&task_id).cloned().unwrap_or_default()
     }
 
     /// 取出并清空事件队列（JSON 字符串数组）。
@@ -654,7 +694,7 @@ async fn handle_transfer(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     let result = connectivity::transfer::run_recv(&conn, &receive_dir, decide).await;
     inner.pending.lock().unwrap().remove(&request_id);
     match result {
-        Ok((outcome, _)) => {
+        Ok((outcome, received)) => {
             if let Ok(db) = inner_done.db() {
                 let records: Vec<transfers::FileRecord> = outcome
                     .files
@@ -688,6 +728,7 @@ async fn handle_transfer(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
                     "task_id": outcome.task_id,
                     "direction": "recv",
                     "ok": true,
+                    "received_paths": received,
                 }),
             );
         }

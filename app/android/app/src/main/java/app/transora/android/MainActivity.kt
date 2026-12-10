@@ -46,12 +46,16 @@ import com.journeyapps.barcodescanner.ScanOptions
 import androidx.lifecycle.viewmodel.compose.viewModel
 
 class MainActivity : ComponentActivity() {
+    /** 当前 ViewModel（深链转发用；Compose 内 viewModel() 首次创建后保存）。 */
+    internal var vmRef: TransoraViewModel? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val deepLink = intent?.data?.toString()
         setContent {
             MaterialTheme {
                 val vm: TransoraViewModel = viewModel()
+                vmRef = vm
                 androidx.compose.runtime.LaunchedEffect(deepLink) {
                     deepLink?.let { vm.handleScannedText(it) }
                 }
@@ -62,19 +66,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
-        // 单实例模式下新的深链（transora://…）
-        intent.data?.let { handleExternalLink(it.toString()) }
-    }
-
-    private fun handleExternalLink(link: String) {
-        // 简化：交给 ViewModel（通过全局单例状态）——此处记录，下次组合时提示
-        pendingLink = link
-    }
-
-    companion object {
-        /** 简化深链暂存（正式实现用 SingleLiveEvent/Flow）。 */
-        @Volatile
-        var pendingLink: String? = null
+        // 单实例模式：新的深链直接投递给 ViewModel
+        intent.data?.let { vmRef?.handleScannedText(it.toString()) }
     }
 }
 
@@ -100,14 +93,6 @@ fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
 
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.let { viewModel.handleScannedText(it) }
-    }
-
-    // 处理 Activity.onNewIntent 暂存的深链
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        MainActivity.pendingLink?.let {
-            viewModel.handleScannedText(it)
-            MainActivity.pendingLink = null
-        }
     }
 
     Scaffold { padding ->
@@ -198,10 +183,16 @@ fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
             // 进度
             ui.progress?.let { p ->
                 Spacer(Modifier.height(8.dp))
-                Text(
-                    "${p.fileName}：${p.doneBytes}/${p.totalBytes}",
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                Row(
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "${p.fileName}：${p.doneBytes}/${p.totalBytes}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    TextButton(onClick = { viewModel.cancelTransfer(p.taskId) }) { Text("取消") }
+                }
             }
 
             // toast

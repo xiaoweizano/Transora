@@ -130,9 +130,19 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
                     TransferForegroundService.stop(getApplication())
                 }
                 val ok = ev.optBoolean("ok")
+                // 接收方向：把文件保存到系统「下载/Transora」
+                val receivedNote = if (ok && ev.optString("direction") == "recv") {
+                    val paths = ev.optJSONArray("received_paths")?.let { arr ->
+                        (0 until arr.length()).map { arr.optString(it) }
+                    } ?: emptyList()
+                    val saved = paths.count { p ->
+                        runCatching { saveToDownloads(File(p)) }.getOrDefault(false)
+                    }
+                    if (saved > 0) "，已保存 $saved 个文件到下载/Transora" else ""
+                } else ""
                 _ui.value = _ui.value.copy(
                     progress = null,
-                    toast = if (ok) "传输完成，完整性校验通过" else "传输失败",
+                    toast = if (ok) "传输完成，完整性校验通过$receivedNote" else "传输失败",
                 )
                 refreshHistory()
             }
@@ -204,6 +214,46 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             else -> _ui.value = _ui.value.copy(toast = "无法识别的二维码")
+        }
+    }
+
+    /** 取消发送任务（接收端保留 .part，重试可续传）。 */
+    fun cancelTransfer(taskId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            core?.cancelTransfer(taskId)
+            _ui.value = _ui.value.copy(toast = "已取消（接收方保留进度，重试可续传）")
+        }
+    }
+
+    /** 把接收到的文件保存到系统下载目录（API 29+ 免权限；低版本回退应用外部目录）。 */
+    private fun saveToDownloads(file: File): Boolean {
+        if (!file.exists()) return false
+        val ctx = getApplication<Application>()
+        return try {
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                    put(
+                        android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                        android.os.Environment.DIRECTORY_DOWNLOADS + "/Transora",
+                    )
+                }
+                val uri = ctx.contentResolver.insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    values,
+                ) ?: return false
+                ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                    file.inputStream().use { it.copyTo(out) }
+                } != null
+            } else {
+                val dir = File(ctx.getExternalFilesDir(null), "Transora").apply { mkdirs() }
+                val dst = File(dir, file.name)
+                file.copyTo(dst, overwrite = true)
+                dst.exists()
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 

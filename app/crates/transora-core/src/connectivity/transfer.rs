@@ -158,7 +158,7 @@ pub async fn run_send(
                 .await
                 .map_err(TransoraError::Io)?;
         }
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; crate::transfer::RECV_BUF_SIZE];
         loop {
             let n = tokio::io::AsyncReadExt::read(&mut fh, &mut buf)
                 .await
@@ -464,7 +464,7 @@ async fn recv_one_file(
                 .await
                 .map_err(TransoraError::Io)?;
             let mut fed: u64 = 0;
-            let mut buf = vec![0u8; 64 * 1024];
+            let mut buf = vec![0u8; crate::transfer::RECV_BUF_SIZE];
             while fed < skip {
                 let want = buf.len().min((skip - fed) as usize);
                 let n = existing
@@ -480,32 +480,59 @@ async fn recv_one_file(
             }
             drop(existing);
         }
-        let mut out = if skip > 0 {
-            tokio::fs::OpenOptions::new()
-                .append(true)
-                .open(&part)
-                .await
-                .map_err(TransoraError::Io)?
-        } else {
-            tokio::fs::File::create(&part)
-                .await
-                .map_err(TransoraError::Io)?
-        };
+        // 写线程：BufWriter（8MB）+ 有界 channel 解耦——网络读与磁盘写并行，
+        // 单次 flush/sync（V1.5 性能项：512 MiB 基线 36→预期接近磁盘顺序写上限）
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let part_for_writer = part.clone();
+        let append = skip > 0;
+        let writer_task = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let file = if append {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&part_for_writer)?
+            } else {
+                std::fs::File::create(&part_for_writer)?
+            };
+            let mut writer = std::io::BufWriter::with_capacity(8 * 1024 * 1024, file);
+            while let Some(chunk) = rx.blocking_recv() {
+                writer.write_all(&chunk)?;
+            }
+            writer.flush()?;
+            writer
+                .into_inner()
+                .map_err(|e| e.into_error())?
+                .sync_all()?;
+            Ok(())
+        });
+
         let mut remaining = f.size - skip;
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; crate::transfer::RECV_BUF_SIZE];
+        let mut read_err: Option<TransoraError> = None;
         while remaining > 0 {
             let want = buf.len().min(remaining as usize);
-            recv.read_exact(&mut buf[..want])
-                .await
-                .map_err(|e| TransoraError::Connection(format!("数据流中断: {e}")))?;
+            if let Err(e) = recv.read_exact(&mut buf[..want]).await {
+                read_err = Some(TransoraError::Connection(format!("数据流中断: {e}")));
+                break;
+            }
             hasher.update(&buf[..want]);
-            out.write_all(&buf[..want])
-                .await
-                .map_err(TransoraError::Io)?;
+            let chunk = buf[..want].to_vec();
+            if tx.send(chunk).await.is_err() {
+                read_err = Some(TransoraError::Io(std::io::Error::other(
+                    "写线程已退出（磁盘写入失败）",
+                )));
+                break;
+            }
             remaining -= want as u64;
         }
-        out.flush().await.map_err(TransoraError::Io)?;
-        out.sync_all().await.map_err(TransoraError::Io)?;
+        drop(tx); // 结束写循环 → 写线程 flush + sync
+        let writer_res = writer_task
+            .await
+            .map_err(|e| TransoraError::Io(std::io::Error::other(e)))?;
+        writer_res.map_err(TransoraError::Io)?;
+        if let Some(e) = read_err {
+            return Err(e); // 写线程已 flush 收到的部分（.part 保留，可续传）
+        }
         Ok::<String, TransoraError>(hex::encode(hasher.finalize()))
     }
     .await;

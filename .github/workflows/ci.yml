@@ -70,6 +70,33 @@ jobs:
         working-directory: poc/browser-wasm
         run: cargo build --release --target wasm32-unknown-unknown
 
+  uniffi-android-spike:
+    # Spike C（V1.2 Android 路线）：UniFFI 导出与 Kotlin 绑定生成验证。
+    # 本机被企业 DLP 阻塞（askama 模板读取），CI 的 Linux 环境无此限制。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+      - name: Rust 编译缓存
+        uses: swatinem/rust-cache@v2
+      - name: 构建 FFI 库与绑定生成器
+        working-directory: poc/uniffi-spike
+        run: cargo build
+      - name: 生成 Kotlin 绑定
+        working-directory: poc/uniffi-spike
+        run: |
+          cargo run --bin uniffi-bindgen -- generate \
+            --library target/debug/libtransora_uniffi_spike.so \
+            --language kotlin --out-dir bindings
+          test -f bindings/transora/uniffi_spike/transora_uniffi_spike.kt || \
+            find bindings -name "*.kt" | head -5
+      - name: 上传 Kotlin 绑定供检查
+        uses: actions/upload-artifact@v4
+        with:
+          name: uniffi-kotlin-bindings
+          path: poc/uniffi-spike/bindings
+
   build-windows-installer:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest

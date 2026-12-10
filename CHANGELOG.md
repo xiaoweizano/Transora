@@ -39,3 +39,12 @@
 - 协议文档 `docs/protocol.md`（v1 正式化）
 - V1.0 验收自查表（09 逐项对照）
 - README 更新、deny.toml（许可证合规，CI 执行）
+
+### 验收补强（commit e666713）
+- 真实连接类型判定（lan_direct / p2p_direct / relay，历史列表展示）
+- 协议模糊测试（7000+ 随机/畸形输入不 panic）
+- 双设备实测手册 `docs/testing-manual.md`
+
+### V1.2 Spike C（UniFFI）
+- uniffi 0.33 proc-macro 导出：身份/路径校验/协议编码/结构化错误，Windows 编译通过
+- Kotlin 绑定生成被 DLP 阻塞（askama 模板），CI `uniffi-android-spike` job 兜底

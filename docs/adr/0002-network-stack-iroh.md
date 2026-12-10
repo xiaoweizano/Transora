@@ -36,6 +36,9 @@
    - 浏览器 spike 已启动：iroh wasm 分支确认存在、依赖树可编译至 ring；本机构建被企业 DLP 阻塞
      （clang 读源文件被替换为加密视图，见 `docs/reports/05_SPIKE_B_BROWSER.md`），CI Linux 环境无此
      限制，wasm 构建验证已加入 CI（`wasm-browser-spike` job）。
+   - Android spike 已启动：UniFFI 0.33 proc-macro 导出（身份/路径校验/协议编码/结构化错误）
+     在 Windows 编译通过，证明 transora-core 可无侵入暴露给 Kotlin；Kotlin 绑定生成器（askama
+     模板）被同一 DLP 阻塞，CI `uniffi-android-spike` job 兜底（`docs/reports/07_SPIKE_C_ANDROID_UNIFFI.md`）。
 
 ## 风险与缓解
 

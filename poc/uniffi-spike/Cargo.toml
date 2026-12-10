@@ -1,0 +1,16 @@
+[package]
+name = "transora-uniffi-spike"
+version = "0.1.0"
+edition = "2021"
+description = "V1.2 Spike C：UniFFI 绑定验证（transora-core → Kotlin/Android 复用路径）"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+transora-core = { path = "../../app/crates/transora-core" }
+uniffi = { version = "0.33", features = ["cli"] }
+thiserror = "2"
+
+[build-dependencies]
+uniffi = { version = "0.33" }

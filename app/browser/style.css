@@ -1,0 +1,103 @@
+/* Transora Web 客户端（V1.1 浏览器临时会话界面） */
+:root {
+  --navy-deep: #0b2545;
+  --navy: #13315c;
+  --tech-blue: #2f6fed;
+  --teal: #3fb8af;
+  --bg: #f5f7fb;
+  --card: #ffffff;
+  --text: #1c2b3a;
+  --muted: #5b6b7c;
+  --border: #e3e9f2;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.topbar {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 14px 20px;
+  background: linear-gradient(120deg, var(--navy-deep), var(--navy) 60%, #1b3a6b);
+  color: #fff;
+}
+
+.brand {
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.slogan {
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+main {
+  max-width: 640px;
+  margin: 20px auto;
+  padding: 0 16px;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 18px;
+  margin-bottom: 14px;
+}
+
+.card h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  color: var(--navy);
+}
+
+.muted {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.ok {
+  color: #2e9e5b;
+}
+
+.err {
+  color: #c23b2e;
+}
+
+ul {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 0;
+}
+
+li {
+  padding: 5px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+li:last-child {
+  border-bottom: none;
+}
+
+input[type="file"] {
+  font-size: 13px;
+  margin: 6px 0;
+}
+
+a.download {
+  color: var(--tech-blue);
+  text-decoration: none;
+  font-weight: 600;
+}

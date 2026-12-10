@@ -70,6 +70,18 @@ jobs:
         working-directory: poc/browser-wasm
         run: cargo build --release --target wasm32-unknown-unknown
 
+      - name: 生成 Web 客户端 wasm 绑定
+        working-directory: poc/browser-wasm
+        run: |
+          cargo install wasm-bindgen-cli --locked
+          wasm-bindgen --target web             --out-dir ../../app/browser/pkg             target/wasm32-unknown-unknown/release/transora_browser_spike.wasm
+
+      - name: 上传 Web 客户端 wasm
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-wasm-pkg
+          path: app/browser/pkg
+
   uniffi-android-spike:
     # Spike C（V1.2 Android 路线）：UniFFI 导出与 Kotlin 绑定生成验证。
     # 本机被企业 DLP 阻塞（askama 模板读取），CI 的 Linux 环境无此限制。

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Transora — 浏览器临时会话</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="brand">Transora</span>
+      <span class="slogan">Files Move Freely.</span>
+    </header>
+
+    <main>
+      <section class="card" id="status-card">
+        <h2>连接状态</h2>
+        <p id="status" class="muted">正在初始化…</p>
+        <p id="session-meta" class="muted"></p>
+      </section>
+
+      <section class="card" id="send-card" hidden>
+        <h2>发送文件到桌面端</h2>
+        <input type="file" id="file-input" multiple />
+        <ul id="send-list" class="muted"></ul>
+      </section>
+
+      <section class="card" id="recv-card" hidden>
+        <h2>来自桌面端的文件</h2>
+        <p class="muted">任务接收时请保持本标签页打开；关闭标签页会断开会话。</p>
+        <ul id="recv-list"></ul>
+      </section>
+
+      <section class="card" id="caps-card">
+        <h2>浏览器能力检测</h2>
+        <ul id="caps" class="muted"></ul>
+      </section>
+    </main>
+
+    <script type="module" src="main.js"></script>
+  </body>
+</html>

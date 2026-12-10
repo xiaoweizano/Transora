@@ -275,6 +275,19 @@ export default function App() {
     setBrowserInvite(r.link);
   };
 
+  const sendToBrowser = async (sessionId: string) => {
+    const files = await open({ multiple: true, title: "发送到浏览器会话" });
+    if (!files) return;
+    const paths = Array.isArray(files) ? files : [files];
+    if (paths.length === 0) return;
+    try {
+      await invoke("send_files", { deviceId: "browser:" + sessionId, paths });
+    } catch (e) {
+      setToast({ ok: false, text: `发送失败：${String(e)}` });
+      setTimeout(() => setToast(null), 6000);
+    }
+  };
+
   const revokeBrowserSession = async (sessionId: string) => {
     await invoke("revoke_browser_session", { sessionId });
     refreshBrowserSessions();
@@ -517,6 +530,12 @@ export default function App() {
                     <span className="muted">
                       {bs.browser} · 到期 {new Date(bs.expires_at).toLocaleTimeString()}
                     </span>
+                    <button
+                      className="btn-small"
+                      onClick={() => sendToBrowser(bs.session_id)}
+                    >
+                      发送文件
+                    </button>
                     <button
                       className="btn-small"
                       onClick={() => revokeBrowserSession(bs.session_id)}

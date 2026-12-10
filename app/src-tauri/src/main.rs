@@ -272,6 +272,7 @@ pub mod app_lib {
                 create_browser_invite,
                 list_browser_sessions,
                 revoke_browser_session,
+                send_to_browser,
             ])
             .run(tauri::generate_context!())
             .expect("Transora 启动失败");
@@ -894,6 +895,106 @@ pub mod app_lib {
         }))
     }
 
+    /// 发送文件到浏览器会话（桌面端为发送方；浏览器端接收并保存）。
+    #[tauri::command]
+    async fn send_to_browser(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, Arc<AppState>>,
+        session_id: String,
+        paths: Vec<String>,
+        task_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let s = state.inner().clone();
+        let conn = {
+            let conns = s.browser_conns.lock().unwrap();
+            conns
+                .get(&session_id)
+                .cloned()
+                .ok_or_else(|| "浏览器会话不存在或已断开".to_string())?
+        };
+        let task_id = task_id.unwrap_or_else(|| {
+            format!(
+                "t-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            )
+        });
+        let input: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let files: Vec<(PathBuf, String)> =
+            transora_core::transfer::expand_send_paths(&input).map_err(|e| e.to_string())?;
+
+        // 预建历史（发送方向；SHA-256 会话内完成）
+        {
+            let db = s.db().map_err(|e| e.to_string())?;
+            let records: Vec<transfers::FileRecord> = files
+                .iter()
+                .map(|(p, name)| {
+                    let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                    transfers::FileRecord {
+                        name: name.clone(),
+                        size,
+                        sha256: String::new(),
+                        source_path: Some(p.display().to_string()),
+                    }
+                })
+                .collect();
+            let _ =
+                transfers::record_task(&db, &task_id, "send", "browser", "浏览器会话", &records);
+        }
+
+        let handle_for_progress = app.clone();
+        let s2 = s.clone();
+        let task_id2 = task_id.clone();
+        let result = connectivity::transfer::run_send(&conn, &task_id2, files, move |p| {
+            let _ = handle_for_progress.emit(
+                "transfer-progress",
+                serde_json::json!({
+                    "task_id": p.task_id,
+                    "file_index": p.file_index,
+                    "file_name": p.file_name,
+                    "total_files": p.total_files,
+                    "total_bytes": p.total_bytes,
+                    "done_bytes": p.done_bytes,
+                    "resumed": p.resumed,
+                }),
+            );
+        })
+        .await;
+
+        match result {
+            Ok(outcome) => {
+                let db = s2.db().map_err(|e| e.to_string())?;
+                let _ =
+                    transfers::finish_task(&db, &outcome.task_id, outcome.verified, None, "relay");
+                let _ = app.emit(
+                    "transfer-done",
+                    serde_json::json!({
+                        "task_id": outcome.task_id,
+                        "direction": "send",
+                        "ok": outcome.verified,
+                    }),
+                );
+                Ok(serde_json::json!({ "verified": outcome.verified }))
+            }
+            Err(e) => {
+                let db = s2.db().map_err(|e2| e2.to_string())?;
+                let _ = transfers::finish_task(&db, &task_id, false, Some(&e), "relay");
+                let _ = app.emit(
+                    "transfer-done",
+                    serde_json::json!({
+                        "task_id": task_id,
+                        "direction": "send",
+                        "ok": false,
+                        "error": e.to_string(),
+                    }),
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
     /// 发送文件到指定设备。`task_id` 提供时重试原任务（触发接收端续传）。
     #[tauri::command]
     async fn send_files(
@@ -904,6 +1005,10 @@ pub mod app_lib {
         task_id: Option<String>,
     ) -> Result<serde_json::Value, String> {
         let s = state.inner().clone();
+        // 目标为浏览器会话：复用已建立的会话连接（桌面端为发送方）
+        if let Some(session_id) = device_id.strip_prefix("browser:") {
+            return send_to_browser(app, state, session_id.to_string(), paths, task_id).await;
+        }
         let remote: iroh::EndpointId = device_id
             .parse()
             .map_err(|_| format!("设备 ID 非法: {device_id}"))?;

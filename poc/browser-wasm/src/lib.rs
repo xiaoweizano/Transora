@@ -245,3 +245,76 @@ impl BrowserSession {
         self.conn.close(0u32.into(), b"browser-left");
     }
 }
+
+// ── 桌面 → 浏览器（接收） ──
+
+/// 接收到的文件（JS 通过 getter 取 name/data）。
+#[wasm_bindgen]
+pub struct ReceivedFile {
+    name: String,
+    verified: bool,
+    data: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl ReceivedFile {
+    #[wasm_bindgen(getter)]
+    pub fn name(&self) -> String { self.name.clone() }
+    #[wasm_bindgen(getter)]
+    pub fn verified(&self) -> bool { self.verified }
+    /// 文件字节（JS 侧为 Uint8Array）。
+    pub fn data(&self) -> Vec<u8> { self.data.clone() }
+}
+
+#[wasm_bindgen]
+impl BrowserSession {
+    /// 等待并接收桌面端发起的一个传输任务（单次调用完成整个任务）。
+    /// 返回 None 表示会话已关闭。
+    pub async fn receive_next(&self) -> Result<Option<Vec<ReceivedFile>>, JsError> {
+        use sha2::Digest;
+        let (mut send, mut recv) = match self.conn.accept_bi().await {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+        let manifest_body = read_frame(&mut recv).await?;
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest_body)
+            .map_err(|e| js_err(format!("manifest 解析失败: {e}")))?;
+        let empty = Vec::new();
+        let files = manifest["v"]["files"].as_array().unwrap_or(&empty);
+        if manifest["t"].as_str() != Some("Manifest") {
+            return Err(js_err("协议错误：期待 Manifest".into()));
+        }
+        // 浏览器端同样不静默接收：由 JS 层调用前确认；此处直接接受
+        // （Web 页面在 receive_next 前展示确认对话框）。
+        let ack = serde_json::json!({ "t": "Ack", "v": { "accept": true, "reason": null, "resume": [] } });
+        write_frame(&mut send, &serde_json::to_vec(&ack).unwrap()).await?;
+        let mut out = Vec::with_capacity(files.len());
+        for f in files {
+            let name = f["name"].as_str().unwrap_or("unnamed").to_string();
+            let size = f["size"].as_u64().unwrap_or(0);
+            let expected = f["sha256"].as_str().unwrap_or_default().to_string();
+            let mut hasher = sha2::Sha256::new();
+            let mut data = Vec::with_capacity(size as usize);
+            let mut remaining = size;
+            let mut buf = vec![0u8; 64 * 1024];
+            while remaining > 0 {
+                let want = (buf.len() as u64).min(remaining) as usize;
+                recv.read_exact(&mut buf[..want])
+                    .await
+                    .map_err(|e| js_err(format!("数据流中断: {e}")))?;
+                hasher.update(&buf[..want]);
+                data.extend_from_slice(&buf[..want]);
+                remaining -= want as u64;
+            }
+            let got = hex::encode(hasher.finalize());
+            out.push(ReceivedFile {
+                name,
+                verified: got == expected,
+                data,
+            });
+        }
+        // 等桌面端最终结果（以本地校验为准，此处仅确认协议完成）
+        let _ = read_frame(&mut recv).await;
+        Ok(Some(out))
+    }
+}

@@ -20,6 +20,9 @@ src-tauri/gen/
 Thumbs.db
 .DS_Store
 
+# Web 客户端 wasm 产物
+app/browser/pkg/
+
 # 本地实验产物
 poc/**/*.log
 poc/tmp/

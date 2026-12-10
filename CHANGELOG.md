@@ -51,6 +51,11 @@
 - wasm 客户端 join/upload（构建验证留 CI）
 - 协议文档 §10
 
+### V1.1 双向传输与 Web 客户端（commit a12b28b）
+- 桌面→浏览器发送（复用会话连接）；wasm receive_next（流式接收+本地 SHA-256）
+- Web 客户端 app/browser/（邀请解析/能力检测/上传/接收/离开提示）
+- CI 生成 wasm pkg artifact
+
 ### V1.2 Spike C（UniFFI）
 - uniffi 0.33 proc-macro 导出：身份/路径校验/协议编码/结构化错误，Windows 编译通过
 - Kotlin 绑定生成被 DLP 阻塞（askama 模板），CI `uniffi-android-spike` job 兜底

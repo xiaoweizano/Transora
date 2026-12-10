@@ -95,6 +95,7 @@ export default function App() {
   const [closeToTray, setCloseToTray] = useState<boolean>(true);
   const [dragging, setDragging] = useState<boolean>(false);
   const [browserInvite, setBrowserInvite] = useState<string>("");
+  const [inviteBase, setInviteBase] = useState<string>("");
   const [historyFilter, setHistoryFilter] = useState<"all" | "send" | "recv">("all");
   const [groups, setGroups] = useState<
     { group_id: string; name: string; device_ids: string[] }[]
@@ -342,6 +343,12 @@ export default function App() {
     if (!incoming) return;
     await invoke("respond_request", { requestId: incoming.request_id, decision });
     setIncoming(null);
+  };
+
+  const saveInviteBase = async () => {
+    await invoke("set_invite_link_base", { linkBase: inviteBase });
+    setToast({ ok: true, text: t("邀请链接前缀已保存") });
+    setTimeout(() => setToast(null), 4000);
   };
 
   const createBrowserInvite = async () => {
@@ -647,6 +654,17 @@ export default function App() {
               <div className="setting-row">
                 <span>浏览器临时会话（V1.1）</span>
                 <button className="btn-small" onClick={createBrowserInvite}>{t("生成邀请链接")}</button>
+              </div>
+              <div className="setting-inline">
+                <input
+                  placeholder={t("Web 客户端地址（邀请链接前缀）")}
+                  aria-label={t("邀请链接前缀")}
+                  value={inviteBase}
+                  onChange={(e) => setInviteBase(e.target.value)}
+                />
+                <button className="btn-small" onClick={saveInviteBase}>
+                  {t("保存")}
+                </button>
               </div>
               {browserInvite && (
                 <div className="browser-invite">

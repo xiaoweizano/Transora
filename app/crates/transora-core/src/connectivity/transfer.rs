@@ -625,8 +625,36 @@ impl ProtocolMessage {
 // 结构一致，仅流结构不同。协议文档 §11。
 // ══════════════════════════════════════════════════════════════════
 
-/// v2 并发文件流上限。
-pub const MAX_INFLIGHT_FILES: usize = 4;
+/// v2 并发文件流硬上限（自适应窗口不会超过它）。
+pub const MAX_INFLIGHT_FILES: usize = 8;
+/// v2 并发文件流最小窗口。
+pub const MIN_INFLIGHT_FILES: usize = 2;
+
+/// 自适应并发窗口（V1.5）：
+/// 小文件任务并发更高（隐藏每文件流建立开销），大文件任务降低并发
+/// （避免多头随机读与写线程竞争磁盘带宽——实测大文件瓶颈在磁盘顺序写）。
+/// 受 CPU 核数与 [MIN, MAX] 约束。
+pub fn inflight_window(files: &[crate::protocol::ManifestFile]) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let avg_size = if files.is_empty() {
+        0
+    } else {
+        files.iter().map(|f| f.size).sum::<u64>() / files.len() as u64
+    };
+    let by_size = if avg_size < 256 * 1024 {
+        MAX_INFLIGHT_FILES
+    } else if avg_size < 4 * 1024 * 1024 {
+        4
+    } else {
+        MIN_INFLIGHT_FILES
+    };
+    // 不超过 CPU 核数的两倍（避免流任务挤压写线程）
+    by_size
+        .min(cpus * 2)
+        .clamp(MIN_INFLIGHT_FILES, MAX_INFLIGHT_FILES)
+}
 
 /// 文件流首帧。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -701,8 +729,9 @@ pub async fn run_send_v2(
     let mut pending: Vec<(usize, &(PathBuf, String))> = files.iter().enumerate().collect();
     let mut done_bytes: u64 = 0;
     let mut all_file_verified = true;
+    let window = inflight_window(&manifest.files);
     while !pending.is_empty() || !handles.is_empty() {
-        while handles.len() < MAX_INFLIGHT_FILES {
+        while handles.len() < window {
             let Some((index, (path, rel_name))) = pending.pop() else {
                 break;
             };
@@ -1057,4 +1086,36 @@ pub async fn run_recv_v2(
         },
         received,
     ))
+}
+
+#[cfg(test)]
+mod inflight_tests {
+    use super::*;
+    use crate::protocol::ManifestFile;
+
+    fn mf(size: u64) -> ManifestFile {
+        ManifestFile {
+            name: "f".into(),
+            size,
+            sha256: hex::encode([0u8; 32]),
+        }
+    }
+
+    #[test]
+    fn adaptive_window_by_file_size() {
+        // 小文件（<256 KiB）→ 最大窗口
+        let small = vec![mf(64 * 1024); 10];
+        assert_eq!(inflight_window(&small), MAX_INFLIGHT_FILES);
+        // 中等（<4 MiB）→ 4
+        let mid = vec![mf(1024 * 1024); 10];
+        assert_eq!(
+            inflight_window(&mid),
+            4.clamp(MIN_INFLIGHT_FILES, MAX_INFLIGHT_FILES)
+        );
+        // 大文件 → 最小窗口（磁盘顺序写瓶颈）
+        let big = vec![mf(512 * 1024 * 1024); 2];
+        assert_eq!(inflight_window(&big), MIN_INFLIGHT_FILES);
+        // 边界：空清单不 panic
+        assert!(inflight_window(&[]) >= MIN_INFLIGHT_FILES);
+    }
 }

@@ -199,4 +199,7 @@ const EN: Record<string, string> = {
     "End-to-end device transfers, verified before delivery",
   "局域网直连 / 互联网 P2P / 加密中继": "LAN direct / Internet P2P / Encrypted relay",
   "语言": "Language",
+  "邀请链接前缀": "Invite link prefix",
+  "邀请链接前缀已保存": "Invite link prefix saved",
+  "Web 客户端地址（邀请链接前缀）": "Web client URL (invite link prefix)",
 };

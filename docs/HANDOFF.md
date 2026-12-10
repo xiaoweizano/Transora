@@ -70,5 +70,4 @@ CI 产物：`browser-wasm-pkg`（部署到 `app/browser/pkg/`）、`uniffi-kotli
 
 - 浏览器会话大文件分块（当前整块发送）
 - 深链正式实现建议 Flow/Event 总线（Android 当前用 Activity 引用转发）
-- 大量小文件已通过 v2 达 64.2 MiB/s，更大规模可考虑接收端并发度自适应
 - `chrono` unmaintained（iroh 传递依赖，无漏洞，随升级观察）

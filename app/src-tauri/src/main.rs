@@ -278,6 +278,7 @@ pub mod app_lib {
                 add_device_to_group,
                 remove_device_from_group,
                 export_history,
+                set_invite_link_base,
                 create_browser_invite,
                 list_browser_sessions,
                 revoke_browser_session,
@@ -1452,6 +1453,22 @@ pub mod app_lib {
         transfers::clear_all(&db).map_err(|e| e.to_string())
     }
 
+    /// 设置浏览器邀请链接前缀（V1.1；如部署的 Web 客户端地址）。
+    #[tauri::command]
+    fn set_invite_link_base(
+        state: tauri::State<'_, Arc<AppState>>,
+        link_base: String,
+    ) -> Result<(), String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        db.execute(
+            "INSERT INTO settings (key, value) VALUES ('invite_link_base', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![link_base.trim()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// 设备组列表。
     #[tauri::command]
     fn list_groups(state: tauri::State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
@@ -1523,8 +1540,24 @@ pub mod app_lib {
         state: tauri::State<'_, Arc<AppState>>,
         link_base: Option<String>,
     ) -> serde_json::Value {
+        // 前缀优先级：命令参数 > settings 表（用户可配置）> 占位默认
         let base = link_base
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                state
+                    .inner()
+                    .db()
+                    .ok()
+                    .and_then(|db| {
+                        db.query_row(
+                            "SELECT value FROM settings WHERE key = 'invite_link_base'",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                    })
+                    .filter(|v| !v.trim().is_empty())
+            })
             .unwrap_or_else(|| "http://localhost:1421/".to_string());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

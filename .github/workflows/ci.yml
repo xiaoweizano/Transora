@@ -153,6 +153,29 @@ jobs:
           name: transora-android-apk
           path: app/android/app/build/outputs/apk/debug/*.apk
 
+
+  control-plane-poc:
+    # V2.0 控制面 PoC（Go，标准库零依赖）：本机 Go 工具链被 DLP 干扰，CI 兜底
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: go vet
+        working-directory: control-plane
+        run: go vet ./...
+      - name: go test
+        working-directory: control-plane
+        run: go test ./...
+      - name: 冒烟（启动 + 健康检查）
+        working-directory: control-plane
+        run: |
+          go run ./cmd/control -addr 127.0.0.1:8800 -data /tmp/control-data.json &
+          sleep 2
+          curl -sf http://127.0.0.1:8800/healthz
+          curl -sf -X POST http://127.0.0.1:8800/v1/orgs -d '{"name":"冒烟组织"}'
+
   build-windows-installer:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest

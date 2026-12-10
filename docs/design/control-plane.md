@@ -120,7 +120,16 @@ migrations/                    # golang-migrate 版本化迁移
 - 不绕过企业防火墙/网络隔离（Relay 部署在企业可控网段）。
 - 不承诺离线控制面下的策略更新（离线时使用最后一次生效策略并记录时间）。
 
-## 9. 下一步（V2.0 开发前置）
+## 9. 环境验证发现（2026-12-10）
+
+PoC 代码已就绪（`control-plane/`，纯标准库 + JSON 存储），但本机 Go 工具链构建被
+企业 DLP 干扰（crypto 内部包的 C/汇编文件对 gcc 进程呈现加密视图，与
+`05_SPIKE_B_BROWSER.md` 的 clang 问题同类）。**Go 候选必须在无 DLP 环境（CI）验证**
+——CI `control-plane-poc` job 已就绪。若 CI 通过则 Go 候选风险解除；若仍失败，
+回退候选：Rust（axum/tokio，与 core 同栈）或 Node/TypeScript，控制面为纯
+JSON/HTTP 服务，语言可替换成本低。
+
+## 10. 下一步（V2.0 开发前置）
 
 1. 与目标客户确认 OIDC/SAML 优先级与审计字段清单；
 2. 完成 `policy` 合并规则的可测试规格（本设计稿为起点）；

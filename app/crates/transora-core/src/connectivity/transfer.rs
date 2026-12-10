@@ -456,7 +456,7 @@ async fn recv_one_file(
 
     let write_result = async {
         use sha2::Digest;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         let mut hasher = sha2::Sha256::new();
         // 续传：已收字节从磁盘重读进哈希（保证全文件一次哈希语义）
         if skip > 0 {

@@ -502,6 +502,12 @@ export default function App() {
                 <div className="browser-invite">
                   <input readOnly value={browserInvite} onFocus={(e) => e.currentTarget.select()} />
                   <span className="muted">链接 60 分钟内一次性有效</span>
+                  {!relayUrl && (
+                    <span className="conflict-note">
+                      ⚠ 未配置 Relay：浏览器无法直连本机（浏览器仅能经中继连接）。
+                      请先在上方填写 Relay 地址并重启。
+                    </span>
+                  )}
                 </div>
               )}
               <ul className="history">

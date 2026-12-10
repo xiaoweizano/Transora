@@ -45,6 +45,12 @@
 - 协议模糊测试（7000+ 随机/畸形输入不 panic）
 - 双设备实测手册 `docs/testing-manual.md`
 
+### V1.1 开发启动（commit 1ebc9b9）
+- 浏览器临时会话：一次性邀请（60min/一次性）、会话撤销/过期、握手 + 多轮上传
+- 桌面端：ALPN/accept 分支、UI 邀请/会话管理、接收确认复用、入库（relay）
+- wasm 客户端 join/upload（构建验证留 CI）
+- 协议文档 §10
+
 ### V1.2 Spike C（UniFFI）
 - uniffi 0.33 proc-macro 导出：身份/路径校验/协议编码/结构化错误，Windows 编译通过
 - Kotlin 绑定生成被 DLP 阻塞（askama 模板），CI `uniffi-android-spike` job 兜底

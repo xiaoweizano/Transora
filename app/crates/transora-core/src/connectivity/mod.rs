@@ -132,3 +132,44 @@ mod tests {
         assert!(list.is_trusted("c"));
     }
 }
+
+/// 建立传输连接：优先协议 v2（多流并发），对端不支持时自动回退 v1。
+///
+/// 返回 (连接, 实际协议)。旧版客户端只注册 v1 ALPN——直接连 v2 会被拒绝，
+/// 因此回退是兼容性的必要条件（协议文档 §11 的 v1 保留策略在此落地）。
+pub async fn connect_transfer(
+    endpoint: &iroh::Endpoint,
+    addr: iroh::EndpointAddr,
+) -> Result<(iroh::endpoint::Connection, TransferVersion)> {
+    match endpoint
+        .connect(addr.clone(), crate::TRANSFER_V2_ALPN)
+        .await
+    {
+        Ok(conn) => Ok((conn, TransferVersion::V2)),
+        Err(_) => {
+            let conn = endpoint
+                .connect(addr, crate::TRANSFER_ALPN)
+                .await
+                .map_err(|e| {
+                    TransoraError::Connection(format!("连接失败（v2 与 v1 均不可用）: {e}"))
+                })?;
+            Ok((conn, TransferVersion::V1))
+        }
+    }
+}
+
+/// 实际协商的传输协议版本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum TransferVersion {
+    V1,
+    V2,
+}
+
+impl TransferVersion {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
+}

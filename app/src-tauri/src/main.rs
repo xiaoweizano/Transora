@@ -1094,7 +1094,8 @@ pub mod app_lib {
         let handle_for_progress = app.clone();
         let s2 = s.clone();
         let task_id2 = task_id.clone();
-        let result = connectivity::transfer::run_send_v2(&conn, &task_id2, files, move |p| {
+        // 浏览器端 wasm 为 v1 协议（协议文档 §10/§11）
+        let result = connectivity::transfer::run_send(&conn, &task_id2, files, move |p| {
             let _ = handle_for_progress.emit(
                 "transfer-progress",
                 serde_json::json!({
@@ -1201,12 +1202,11 @@ pub mod app_lib {
         let handle_for_progress = handle.clone();
         let s2 = s.clone();
         let task_id2 = task_id.clone();
-        let conn = s
-            .manager
-            .endpoint()
-            .connect(addr, transora_core::TRANSFER_V2_ALPN)
+        // 优先 v2，对端不支持时自动回退 v1（协议兼容）
+        let (conn, version) = connectivity::connect_transfer(s.manager.endpoint(), addr)
             .await
             .map_err(|e| format!("连接失败: {e}"))?;
+        tracing::info!(protocol = version.as_str(), "传输连接已建立");
         // 登记活跃任务（供取消），结束后移除
         s.active_sends
             .lock()
@@ -1217,21 +1217,42 @@ pub mod app_lib {
             .unwrap()
             .insert(task_id.clone(), paths.clone());
         let state_for_cleanup = s.clone();
-        let result = connectivity::transfer::run_send(&conn, &task_id2, files, move |p| {
-            let _ = handle_for_progress.emit(
-                "transfer-progress",
-                serde_json::json!({
-                    "task_id": p.task_id,
-                    "file_index": p.file_index,
-                    "file_name": p.file_name,
-                    "total_files": p.total_files,
-                    "total_bytes": p.total_bytes,
-                    "done_bytes": p.done_bytes,
-                    "resumed": p.resumed,
-                }),
-            );
-        })
-        .await;
+        let result = match version {
+            connectivity::TransferVersion::V2 => {
+                connectivity::transfer::run_send_v2(&conn, &task_id2, files, move |p| {
+                    let _ = handle_for_progress.emit(
+                        "transfer-progress",
+                        serde_json::json!({
+                            "task_id": p.task_id,
+                            "file_index": p.file_index,
+                            "file_name": p.file_name,
+                            "total_files": p.total_files,
+                            "total_bytes": p.total_bytes,
+                            "done_bytes": p.done_bytes,
+                            "resumed": p.resumed,
+                        }),
+                    );
+                })
+                .await
+            }
+            connectivity::TransferVersion::V1 => {
+                connectivity::transfer::run_send(&conn, &task_id2, files, move |p| {
+                    let _ = handle_for_progress.emit(
+                        "transfer-progress",
+                        serde_json::json!({
+                            "task_id": p.task_id,
+                            "file_index": p.file_index,
+                            "file_name": p.file_name,
+                            "total_files": p.total_files,
+                            "total_bytes": p.total_bytes,
+                            "done_bytes": p.done_bytes,
+                            "resumed": p.resumed,
+                        }),
+                    );
+                })
+                .await
+            }
+        };
         state_for_cleanup
             .active_sends
             .lock()

@@ -8,6 +8,7 @@ pub mod connectivity;
 pub mod error;
 pub mod identity;
 pub mod paths;
+pub mod policy;
 pub mod protocol;
 pub mod store;
 pub mod transfer;

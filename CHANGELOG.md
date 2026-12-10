@@ -85,6 +85,11 @@
 - Tauri：list/create/delete_group、add/remove_device_to_group、export_history
 - UI：设备组卡片（创建/删除/成员展示）、设备行分组按钮、历史导出按钮
 
+### 兼容与策略与国际化
+- 协议 v2→v1 自动回退（connect_transfer）：旧客户端可互通；兼容集成测试 2/2
+- core policy 模块：企业策略本地强制执行（Relay/外部设备/文件限制/平台），5 单测
+- UI 国际化 zh/en（i18n.ts 字典 + 语言切换），设置区新增语言选择
+
 ### V2.0 预研：控制面设计稿
 - docs/design/control-plane.md：领域模型/API/策略执行模型/认证/部署/非目标（未实现）
 

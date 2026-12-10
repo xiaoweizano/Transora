@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { getLang, setLang, t, useLang, type Lang } from "./i18n";
 import { useEffect, useRef, useState } from "react";
 
 interface IdentityInfo {
@@ -75,6 +76,7 @@ function fmtBytes(n: number): string {
 }
 
 export default function App() {
+  useLang(); // 语言变化触发重渲染
   const [identity, setIdentity] = useState<IdentityInfo | null>(null);
   const [receiveDir, setReceiveDir] = useState("");
   const [devices, setDevices] = useState<Device[]>([]);
@@ -148,7 +150,7 @@ export default function App() {
         const paths = event.payload.paths;
         if (paths.length === 0) return;
         if (!selectedTargetRef.current) {
-          setToast({ ok: false, text: "请先在设备列表选择目标设备，再拖放文件" });
+          setToast({ ok: false, text: t("请先在设备列表选择目标设备，再拖放文件") });
           setTimeout(() => setToast(null), 6000);
           return;
         }
@@ -221,7 +223,7 @@ export default function App() {
     const path = await save({ title: "导出传输历史", defaultPath: "transora-history.json" });
     if (typeof path !== "string") return;
     await invoke("export_history", { path });
-    setToast({ ok: true, text: "历史已导出" });
+    setToast({ ok: true, text: t("历史已导出") });
     setTimeout(() => setToast(null), 4000);
   };
 
@@ -242,7 +244,7 @@ export default function App() {
   const clearHistory = async () => {
     await invoke("clear_history");
     refreshHistory();
-    setToast({ ok: true, text: "历史已清空" });
+    setToast({ ok: true, text: t("历史已清空") });
     setTimeout(() => setToast(null), 4000);
   };
 
@@ -276,7 +278,7 @@ export default function App() {
 
   const pickAndSend = async () => {
     if (!selectedTarget) {
-      setToast({ ok: false, text: "请先选择目标设备" });
+      setToast({ ok: false, text: t("请先选择目标设备") });
       return;
     }
     const files = await open({
@@ -296,7 +298,7 @@ export default function App() {
 
   const retryTask = async (taskId: string, direction: string) => {
     if (!selectedTarget) {
-      setToast({ ok: false, text: "请先选择目标设备" });
+      setToast({ ok: false, text: t("请先选择目标设备") });
       return;
     }
     try {
@@ -314,7 +316,7 @@ export default function App() {
   const cancelTask = async (taskId: string) => {
     try {
       await invoke("cancel_transfer", { taskId });
-      setToast({ ok: true, text: "已取消（接收方保留进度，重试可续传）" });
+      setToast({ ok: true, text: t("已取消（接收方保留进度，重试可续传）") });
       setTimeout(() => setToast(null), 5000);
     } catch (e) {
       setToast({ ok: false, text: String(e) });
@@ -324,7 +326,7 @@ export default function App() {
 
   const saveRelay = async () => {
     await invoke("set_relay_url", { url: relayUrl });
-    setToast({ ok: true, text: "Relay 配置已保存，重启应用后生效" });
+    setToast({ ok: true, text: t("Relay 配置已保存，重启应用后生效") });
     setTimeout(() => setToast(null), 6000);
   };
 
@@ -398,10 +400,8 @@ export default function App() {
         {/* 设备列表 */}
         <section className="card">
           <div className="card-head">
-            <h3>设备</h3>
-            <button className="btn-small" onClick={startPairing}>
-              显示配对码
-            </button>
+            <h3>{t("设备")}</h3>
+            <button className="btn-small" onClick={startPairing}>{t("显示配对码")}</button>
           </div>
           {pairingCode && (
             <div className="pairing-code">
@@ -411,19 +411,17 @@ export default function App() {
           )}
           <div className="pair-form">
             <input
-              placeholder="对方设备 ID（从对方设备页复制）"
+              placeholder={t("对方设备 ID（从对方设备页复制）")}
               value={pairInputId}
               onChange={(e) => setPairInputId(e.target.value)}
             />
             <input
-              placeholder="对方配对码"
+              placeholder={t("对方配对码")}
               value={pairInputCode}
               onChange={(e) => setPairInputCode(e.target.value)}
               maxLength={6}
             />
-            <button className="btn-small" onClick={submitPairing}>
-              连接配对
-            </button>
+            <button className="btn-small" onClick={submitPairing}>{t("连接配对")}</button>
           </div>
           {pairMessage && <div className="muted pair-message">{pairMessage}</div>}
           <ul className="device-list">
@@ -450,12 +448,8 @@ export default function App() {
                     >
                       {d.favorite ? "★" : "☆"}
                     </button>
-                    <button className="btn-small" title="设置别名" onClick={() => editAlias(d)}>
-                      别名
-                    </button>
-                    <button className="btn-small" title="加入设备组" onClick={() => assignToGroup(d)}>
-                      分组
-                    </button>
+                    <button className="btn-small" title={t("设置别名")} onClick={() => editAlias(d)}>{t("别名")}</button>
+                    <button className="btn-small" title={t("加入设备组")} onClick={() => assignToGroup(d)}>{t("分组")}</button>
                   </span>
                 </div>
               </li>
@@ -471,7 +465,7 @@ export default function App() {
         {/* 发送 */}
         <section className="card">
           <div className="card-head">
-            <h3>发送文件</h3>
+            <h3>{t("发送文件")}</h3>
             <button className="btn-primary" onClick={pickAndSend}>
               选择文件发送
             </button>
@@ -496,9 +490,7 @@ export default function App() {
                 <button
                   className="btn-small"
                   onClick={() => cancelTask(progress.task_id)}
-                >
-                  取消
-                </button>
+                >{t("取消")}</button>
               </div>
             </div>
           )}
@@ -507,22 +499,18 @@ export default function App() {
         {/* 历史 */}
         <section className="card">
           <div className="card-head">
-            <h3>最近传输</h3>
+            <h3>{t("最近传输")}</h3>
             <span className="history-tools">
               <select
                 value={historyFilter}
                 onChange={(e) => setHistoryFilter(e.target.value as "all" | "send" | "recv")}
               >
-                <option value="all">全部</option>
-                <option value="send">仅发送</option>
-                <option value="recv">仅接收</option>
+                <option value="all">{t("全部")}</option>
+                <option value="send">{t("仅发送")}</option>
+                <option value="recv">{t("仅接收")}</option>
               </select>
-              <button className="btn-small" onClick={exportHistory}>
-                导出
-              </button>
-              <button className="btn-small" onClick={clearHistory}>
-                清空历史
-              </button>
+              <button className="btn-small" onClick={exportHistory}>{t("导出")}</button>
+              <button className="btn-small" onClick={clearHistory}>{t("清空历史")}</button>
             </span>
           </div>
           <ul className="history">
@@ -558,24 +546,20 @@ export default function App() {
                   <button
                     className="btn-small"
                     onClick={() => retryTask(h.task_id, h.direction)}
-                    title="重试（自动续传接收方已收到的部分）"
-                  >
-                    重试
-                  </button>
+                    title={t("重试（自动续传接收方已收到的部分）")}
+                  >{t("重试")}</button>
                 )}
               </li>
               ))}
-            {history.length === 0 && <li className="muted">暂无传输记录</li>}
+            {history.length === 0 && <li className="muted">{t("暂无传输记录")}</li>}
           </ul>
         </section>
 
         {/* 设备组 */}
         <section className="card">
           <div className="card-head">
-            <h3>设备组</h3>
-            <button className="btn-small" onClick={createGroup}>
-              新建组
-            </button>
+            <h3>{t("设备组")}</h3>
+            <button className="btn-small" onClick={createGroup}>{t("新建组")}</button>
           </div>
           <ul className="history">
             {groups.map((g) => (
@@ -591,19 +575,17 @@ export default function App() {
                         .join("、")
                     : "（空）"}
                 </span>
-                <button className="btn-small" onClick={() => deleteGroup(g.group_id)}>
-                  删除
-                </button>
+                <button className="btn-small" onClick={() => deleteGroup(g.group_id)}>{t("删除")}</button>
               </li>
             ))}
-            {groups.length === 0 && <li className="muted">暂无设备组</li>}
+            {groups.length === 0 && <li className="muted">{t("暂无设备组")}</li>}
           </ul>
         </section>
 
         {/* 设置 */}
         <section className="card">
           <div className="card-head">
-            <h3>设置</h3>
+            <h3>{t("设置")}</h3>
             <button className="btn-small" onClick={() => setShowSettings(!showSettings)}>
               {showSettings ? "收起" : "展开"}
             </button>
@@ -611,7 +593,17 @@ export default function App() {
           {showSettings && (
             <div className="settings">
               <div className="setting-row">
-                <span>局域网发现</span>
+                <span>{t("语言")}</span>
+                <select
+                  value={getLang()}
+                  onChange={(e) => setLang(e.target.value as Lang)}
+                >
+                  <option value="zh">简体中文</option>
+                  <option value="en">English</option>
+                </select>
+              </div>
+              <div className="setting-row">
+                <span>{t("局域网发现")}</span>
                 <button className="btn-small" onClick={toggleDiscovery}>
                   {discoveryOn ? "开启中 · 点击关闭" : "已关闭 · 点击开启"}
                 </button>
@@ -633,13 +625,11 @@ export default function App() {
                 <span>加密中继（Relay）</span>
                 <div className="setting-inline">
                   <input
-                    placeholder="http://relay.example.com（留空=仅局域网）"
+                    placeholder={t("http://relay.example.com（留空=仅局域网）")}
                     value={relayUrl}
                     onChange={(e) => setRelayUrl(e.target.value)}
                   />
-                  <button className="btn-small" onClick={saveRelay}>
-                    保存
-                  </button>
+                  <button className="btn-small" onClick={saveRelay}>{t("保存")}</button>
                 </div>
               </div>
               <p className="muted">
@@ -647,9 +637,7 @@ export default function App() {
               </p>
               <div className="setting-row">
                 <span>浏览器临时会话（V1.1）</span>
-                <button className="btn-small" onClick={createBrowserInvite}>
-                  生成邀请链接
-                </button>
+                <button className="btn-small" onClick={createBrowserInvite}>{t("生成邀请链接")}</button>
               </div>
               {browserInvite && (
                 <div className="browser-invite">
@@ -673,19 +661,15 @@ export default function App() {
                     <button
                       className="btn-small"
                       onClick={() => sendToBrowser(bs.session_id)}
-                    >
-                      发送文件
-                    </button>
+                    >{t("发送文件")}</button>
                     <button
                       className="btn-small"
                       onClick={() => revokeBrowserSession(bs.session_id)}
-                    >
-                      撤销
-                    </button>
+                    >{t("撤销")}</button>
                   </li>
                 ))}
                 {browserSessions.length === 0 && (
-                  <li className="muted">无活跃浏览器会话</li>
+                  <li className="muted">{t("无活跃浏览器会话")}</li>
                 )}
               </ul>
             </div>
@@ -734,29 +718,19 @@ export default function App() {
                   <button
                     className="btn-primary"
                     onClick={() => respond(1)}
-                    title="已存在文件将被覆盖"
-                  >
-                    覆盖接受
-                  </button>
+                    title={t("已存在文件将被覆盖")}
+                  >{t("覆盖接受")}</button>
                   <button
                     className="btn-primary"
                     onClick={() => respond(2)}
-                    title="保留已有文件，新文件自动重命名"
-                  >
-                    重命名接受
-                  </button>
-                  <button className="btn-secondary" onClick={() => respond(0)}>
-                    拒绝
-                  </button>
+                    title={t("保留已有文件，新文件自动重命名")}
+                  >{t("重命名接受")}</button>
+                  <button className="btn-secondary" onClick={() => respond(0)}>{t("拒绝")}</button>
                 </>
               ) : (
                 <>
-                  <button className="btn-primary" onClick={() => respond(1)}>
-                    接受
-                  </button>
-                  <button className="btn-secondary" onClick={() => respond(0)}>
-                    拒绝
-                  </button>
+                  <button className="btn-primary" onClick={() => respond(1)}>{t("接受")}</button>
+                  <button className="btn-secondary" onClick={() => respond(0)}>{t("拒绝")}</button>
                 </>
               )}
             </div>
@@ -768,9 +742,7 @@ export default function App() {
 
       <footer className="footer">
         <span className="muted">接收目录：{receiveDir || "…"}</span>
-        <button className="btn-small" onClick={changeReceiveDir}>
-          更改
-        </button>
+        <button className="btn-small" onClick={changeReceiveDir}>{t("更改")}</button>
         <span className="muted">
           协议 v{identity?.protocol_version ?? "…"} · SHA-256 校验
         </span>

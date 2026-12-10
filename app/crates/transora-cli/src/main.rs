@@ -14,6 +14,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 
 use iroh::{EndpointAddr, TransportAddr};
+use transora_core::connectivity::connect_transfer;
 use transora_core::connectivity::discovery;
 use transora_core::connectivity::transfer::{
     run_recv_v2, run_send_v2, AcceptPolicy, IncomingContext,
@@ -194,14 +195,29 @@ async fn run(cli: Cli) -> Result<()> {
                 let _ = transfers::record_task(&db, &task_id, "send", &to, "远端设备", &records);
             }
 
-            let conn = endpoint
-                .connect(addr, TRANSFER_V2_ALPN)
+            let (conn, version) = connect_transfer(&endpoint, addr)
                 .await
                 .context("连接失败")?;
-            let result = run_send_v2(&conn, &task_id, task_files, |p| {
-                println!("  文件完成: {}（{} 字节）", p.file_name, p.file_bytes);
-            })
-            .await;
+            println!("协议: {}", version.as_str());
+            let result = match version {
+                transora_core::connectivity::TransferVersion::V2 => {
+                    run_send_v2(&conn, &task_id, task_files, |p| {
+                        println!("  文件完成: {}（{} 字节）", p.file_name, p.file_bytes);
+                    })
+                    .await
+                }
+                transora_core::connectivity::TransferVersion::V1 => {
+                    transora_core::connectivity::transfer::run_send(
+                        &conn,
+                        &task_id,
+                        task_files,
+                        |p| {
+                            println!("  文件完成: {}（{} 字节）", p.file_name, p.file_bytes);
+                        },
+                    )
+                    .await
+                }
+            };
             match result {
                 Ok(outcome) => {
                     let _ = transfers::finish_task(

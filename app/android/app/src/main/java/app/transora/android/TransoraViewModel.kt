@@ -47,6 +47,10 @@ data class AppUiState(
     val toast: String? = null,
     val history: List<JSONObject> = emptyList(),
     val relayUrl: String = "",
+    /** 配对二维码载荷（transora:pair?d=<id>&c=<code>），startPairing 时生成 */
+    val pairQrPayload: String? = null,
+    /** 深链/扫码消息（一次性提示） */
+    val deepLinkMessage: String? = null,
 )
 
 /**
@@ -59,6 +63,7 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
     val ui: StateFlow<AppUiState> = _ui
 
     private val prefs = app.getSharedPreferences("transora", Context.MODE_PRIVATE)
+    private var foregroundActive = false
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -106,6 +111,10 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             "transfer-progress" -> {
+                if (!foregroundActive) {
+                    foregroundActive = true
+                    TransferForegroundService.start(getApplication())
+                }
                 _ui.value = _ui.value.copy(
                     progress = TransferProgress(
                         taskId = ev.optString("task_id"),
@@ -116,6 +125,10 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             "transfer-done" -> {
+                if (foregroundActive) {
+                    foregroundActive = false
+                    TransferForegroundService.stop(getApplication())
+                }
                 val ok = ev.optBoolean("ok")
                 _ui.value = _ui.value.copy(
                     progress = null,
@@ -150,7 +163,11 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
     fun startPairing() {
         viewModelScope.launch(Dispatchers.IO) {
             val code = core?.startPairing()
-            _ui.value = _ui.value.copy(pairingCode = code)
+            val me = _ui.value.identity?.deviceId.orEmpty()
+            _ui.value = _ui.value.copy(
+                pairingCode = code,
+                pairQrPayload = code?.let { "transora:pair?d=$me&c=$it" },
+            )
         }
     }
 
@@ -164,6 +181,29 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
             }.onFailure {
                 _ui.value = _ui.value.copy(toast = "配对失败：${it.message}")
             }
+        }
+    }
+
+    /** 处理扫码/深链文本：transora:pair?d=&c= 自动发起配对；transora://join 提示浏览器打开。 */
+    fun handleScannedText(text: String) {
+        val uri = runCatching { android.net.Uri.parse(text) }.getOrNull() ?: return
+        when {
+            uri.scheme == "transora" && uri.host == "pair" -> {
+                val d = uri.getQueryParameter("d")
+                val c = uri.getQueryParameter("c")
+                if (d != null && c != null) {
+                    _ui.value = _ui.value.copy(toast = "正在配对…")
+                    pairWith(d, c)
+                } else {
+                    _ui.value = _ui.value.copy(toast = "二维码缺少配对信息")
+                }
+            }
+            uri.scheme == "transora" && uri.host == "join" -> {
+                _ui.value = _ui.value.copy(
+                    toast = "这是浏览器会话邀请，请在浏览器中打开",
+                )
+            }
+            else -> _ui.value = _ui.value.copy(toast = "无法识别的二维码")
         }
     }
 

@@ -51,8 +51,8 @@ CI：`.github/workflows/ci.yml` 的 `android-build` job 完成上述全流程并
 
 ## 限制 / 待办
 
-- **实机验证**：后台传输、前台服务通知、电池优化、网络切换（11_TECH_SPIKES Spike C）
-- 前台传输通知（Foreground Service）首版未接入——传输期间需保持应用前台
-  并已按需求在 UI 中明示（不伪装后台能力）
-- 二维码配对（当前为设备列表内输入码；二维码列为后续）
-- 邀请链接深链路由（`transora://join` 已注册 intent-filter，页面处理待接）
+- **实机验证**：后台传输、电池优化、网络切换、不同厂商 ROM（11_TECH_SPIKES Spike C）
+- 前台传输通知已接入（TransferForegroundService, dataSync）；实际后台可靠性仍需实机验证
+- 二维码：内置生成（配对码卡片显示）+ 扫码配对（ZXing ScanContract）
+- 深链：`transora://join` 提示浏览器打开；`transora:pair?d=&c=` 自动发起配对；
+  onNewIntent 深链经待处理变量投递（正式实现建议 Flow/Event 总线）

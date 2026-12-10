@@ -51,4 +51,7 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     // UniFFI 运行时（生成的绑定依赖）
     implementation("net.java.dev.jna:jna:5.15.0@aar")
+    // 二维码（生成 + 扫描）
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }

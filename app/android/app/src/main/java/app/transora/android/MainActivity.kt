@@ -1,5 +1,7 @@
 package app.transora.android
 
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -12,7 +14,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.weight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -32,17 +36,45 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import androidx.lifecycle.viewmodel.compose.viewModel
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val deepLink = intent?.data?.toString()
         setContent {
             MaterialTheme {
-                TransoraApp(viewModel = viewModel())
+                val vm: TransoraViewModel = viewModel()
+                androidx.compose.runtime.LaunchedEffect(deepLink) {
+                    deepLink?.let { vm.handleScannedText(it) }
+                }
+                TransoraApp(viewModel = vm)
             }
         }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        // 单实例模式下新的深链（transora://…）
+        intent.data?.let { handleExternalLink(it.toString()) }
+    }
+
+    private fun handleExternalLink(link: String) {
+        // 简化：交给 ViewModel（通过全局单例状态）——此处记录，下次组合时提示
+        pendingLink = link
+    }
+
+    companion object {
+        /** 简化深链暂存（正式实现用 SingleLiveEvent/Flow）。 */
+        @Volatile
+        var pendingLink: String? = null
     }
 }
 
@@ -64,6 +96,18 @@ fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
             return@rememberLauncherForActivityResult
         }
         if (uris.isNotEmpty()) viewModel.sendFiles(target, uris)
+    }
+
+    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        result.contents?.let { viewModel.handleScannedText(it) }
+    }
+
+    // 处理 Activity.onNewIntent 暂存的深链
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        MainActivity.pendingLink?.let {
+            viewModel.handleScannedText(it)
+            MainActivity.pendingLink = null
+        }
     }
 
     Scaffold { padding ->
@@ -88,6 +132,13 @@ fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { viewModel.startPairing() }) { Text("显示配对码") }
                 OutlinedButton(
+                    onClick = {
+                        scanLauncher.launch(
+                            ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                        )
+                    },
+                ) { Text("扫码配对") }
+                OutlinedButton(
                     onClick = { filePicker.launch(arrayOf("*/*")) },
                     enabled = selectedDevice != null,
                 ) { Text("发送文件") }
@@ -98,7 +149,10 @@ fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
                 Card {
                     Column(Modifier.padding(12.dp)) {
                         Text("配对码：$code", style = MaterialTheme.typography.titleMedium)
-                        Text("120 秒内有效，在另一台设备输入", style = MaterialTheme.typography.bodySmall)
+                        ui.pairQrPayload?.let { payload ->
+                            QrImage(payload, sizeDp = 180)
+                        }
+                        Text("120 秒内有效；对方可扫码或手动输入设备 ID + 配对码", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -230,3 +284,28 @@ fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
         )
     }
 }
+
+/** 生成并显示配对二维码（ZXing）。 */
+@Composable
+fun QrImage(content: String, sizeDp: Int = 180) {
+    val bitmap = remember(content) { generateQrBitmap(content) }
+    bitmap?.let {
+        Image(
+            bitmap = it.asImageBitmap(),
+            contentDescription = "配对二维码",
+            modifier = Modifier.size(sizeDp.dp),
+        )
+    }
+}
+
+private fun generateQrBitmap(content: String, size: Int = 512): Bitmap? = runCatching {
+    val hints = mapOf(EncodeHintType.MARGIN to 1)
+    val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size, hints)
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+    for (x in 0 until size) {
+        for (y in 0 until size) {
+            bmp.setPixel(x, y, if (matrix[x, y]) Color.BLACK else Color.WHITE)
+        }
+    }
+    bmp
+}.getOrNull()

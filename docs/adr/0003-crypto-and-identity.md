@@ -11,7 +11,10 @@
 
 ## 决策
 
-1. **设备身份 = iroh SecretKey（Ed25519）**：每台设备一对密钥，公钥即设备 ID，指纹展示用公钥的 z-base-32 前 8 组或 BLAKE3 摘要前 16 字节 hex。密钥由 OS 级安全存储保护（Windows: DPAPI/Keychain/Secret Service，V1.0 先落盘 0600，加密存储列 Phase 2 强化）。
+1. **设备身份 = iroh SecretKey（Ed25519）**：每台设备一对密钥，公钥即设备 ID，指纹展示用公钥的 z-base-32 前 8 组。
+   **Windows 已实现 DPAPI（用户作用域）加密落盘**（identity.key 带 TRSKDP01 魔数头，
+   换用户/机器不可解开；旧明文格式自动兼容加载）；macOS/Linux 目前 0600 明文，
+   Keychain/Secret Service 列为后续（ADR-0005 发布阶段一并处理）。
 2. **传输加密 = iroh 内置 TLS（QUIC TLS1.3）**：连接即互相认证设备公钥；不在应用层再做一次加密（避免双钥复杂度）。Relay 只见加密 QUIC 流（已验证：relay 无法参与握手密钥）。
 3. **完整性校验 = SHA-256**（`02_REQUIREMENTS.md` 指定）：manifest 携带 SHA-256，接收端流式校验后原子落盘。BLAKE3 作为性能优化备选（V1.5 评估，语义不变）。
 4. **配对凭据**：V1.0 用"短期配对码 + 二维码（含一次性 nonce + 签名）"方案；具体协议设计在 Phase 1 pairing 模块实现时细化并补测试。不把长期私钥放进二维码（产品约束）。

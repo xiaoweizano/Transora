@@ -443,20 +443,21 @@ export default function App() {
                   <span className="device-actions">
                     <button
                       className="btn-small"
-                      title={d.favorite ? "取消收藏" : "收藏（置顶）"}
+                      aria-label={d.favorite ? t("取消收藏") : t("收藏（置顶）")}
+                      title={d.favorite ? t("取消收藏") : t("收藏（置顶）")}
                       onClick={() => toggleFavorite(d)}
                     >
                       {d.favorite ? "★" : "☆"}
                     </button>
-                    <button className="btn-small" title={t("设置别名")} onClick={() => editAlias(d)}>{t("别名")}</button>
-                    <button className="btn-small" title={t("加入设备组")} onClick={() => assignToGroup(d)}>{t("分组")}</button>
+                    <button className="btn-small" aria-label={t("设置别名")} title={t("设置别名")} onClick={() => editAlias(d)}>{t("别名")}</button>
+                    <button className="btn-small" aria-label={t("加入设备组")} title={t("加入设备组")} onClick={() => assignToGroup(d)}>{t("分组")}</button>
                   </span>
                 </div>
               </li>
             ))}
             {devices.length === 0 && (
               <li className="muted">
-                还没有发现设备 —— 在另一台设备上打开 Transora 即可自动发现
+                {t("还没有发现设备 —— 在另一台设备上打开 Transora 即可自动发现")}
               </li>
             )}
           </ul>
@@ -466,13 +467,20 @@ export default function App() {
         <section className="card">
           <div className="card-head">
             <h3>{t("发送文件")}</h3>
-            <button className="btn-primary" onClick={pickAndSend}>
-              选择文件发送
+            <button className="btn-primary" onClick={pickAndSend} aria-label={t("选择文件发送")}>
+              {t("选择文件发送")}
             </button>
           </div>
           {progress && (
             <div className="progress">
-              <div className="progress-bar">
+              <div
+                className="progress-bar"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={progress.total_bytes}
+                aria-valuenow={progress.done_bytes}
+                aria-label={progress.file_name}
+              >
                 <div
                   className="progress-fill"
                   style={{
@@ -595,6 +603,7 @@ export default function App() {
               <div className="setting-row">
                 <span>{t("语言")}</span>
                 <select
+                  aria-label={t("语言")}
                   value={getLang()}
                   onChange={(e) => setLang(e.target.value as Lang)}
                 >
@@ -680,8 +689,8 @@ export default function App() {
       {/* 接收确认弹窗 */}
       {incoming && (
         <div className="modal-mask">
-          <div className="modal">
-            <h2>收到传输请求</h2>
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="incoming-title">
+            <h2 id="incoming-title">{t("收到传输请求")}</h2>
             <p className="muted">
               来自{" "}
               <b>

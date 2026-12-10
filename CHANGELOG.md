@@ -90,6 +90,10 @@
 - core policy 模块：企业策略本地强制执行（Relay/外部设备/文件限制/平台），5 单测
 - UI 国际化 zh/en（i18n.ts 字典 + 语言切换），设置区新增语言选择
 
+### 无障碍、密钥保护、兼容回退、策略模块、国际化
+- UI 无障碍：星标/别名/分组按钮 aria-label、进度条 role=progressbar、接收弹窗 role=dialog+aria-modal、语言选择 aria-label
+- 身份密钥 Windows DPAPI 用户作用域加密（魔数头 TRSKDP01 + 旧明文兼容）；测试 7/7（含加密不可见明文/旧格式兼容）
+
 ### V2.0 预研：控制面设计稿
 - docs/design/control-plane.md：领域模型/API/策略执行模型/认证/部署/非目标（未实现）
 

@@ -10,6 +10,7 @@
 | [ADR-0002](0002-network-stack-iroh.md) | P2P 网络栈选型（iroh vs libp2p vs quinn） | 已接受 |
 | [ADR-0003](0003-crypto-and-identity.md) | 密码学与设备身份方案 | 已接受 |
 | [ADR-0004](0004-app-framework-tauri.md) | 桌面应用框架（Tauri 2） | 已接受 |
+| [ADR-0005](0005-signing-and-updates.md) | 代码签名、公证与自动更新方案 | 已接受（待密钥激活） |
 
 ## 状态定义
 

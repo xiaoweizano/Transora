@@ -425,6 +425,8 @@ pub mod app_lib {
                     handle_pairing_conn(handle2, state2, manager2, conn).await;
                 } else if alpn == transora_core::TRANSFER_ALPN {
                     handle_transfer_conn(handle2, state2, conn).await;
+                } else if alpn == transora_core::TRANSFER_V2_ALPN {
+                    handle_transfer_conn_v2(handle2, state2, conn).await;
                 } else if alpn == connectivity::browser_session::BROWSER_SESSION_ALPN {
                     handle_browser_session(handle2, state2, conn).await;
                 } else {
@@ -769,6 +771,140 @@ pub mod app_lib {
         Ok(())
     }
 
+    /// 传输请求（accept 侧，协议 v2 多流）：语义与 v1 一致，文件流并发接收。
+    async fn handle_transfer_conn_v2(
+        handle: AppHandle,
+        state: Arc<AppState>,
+        conn: iroh::endpoint::Connection,
+    ) {
+        let remote = conn.remote_id().to_string();
+        let receive_dir = state.receive_dir.lock().unwrap().clone();
+        let (request_id, rx) = {
+            let (tx, rx) = oneshot::channel();
+            let id = state.next_request_id.fetch_add(1, Ordering::SeqCst);
+            state.pending_requests.lock().unwrap().insert(id, tx);
+            (id, rx)
+        };
+        // manifest 捕获（入库用）
+        let captured = Arc::new(Mutex::new(None::<Arc<TransferManifest>>));
+        let captured2 = captured.clone();
+        let handle_for_decide = handle.clone();
+        let _state_for_decide = state.clone();
+        let remote_for_decide = remote.clone();
+        let decide = move |ctx: transora_core::connectivity::transfer::IncomingContext| {
+            let captured = captured2.clone();
+            let handle = handle_for_decide.clone();
+            let remote = remote_for_decide.clone();
+            Box::pin(async move {
+                let manifest = ctx.manifest.clone();
+                *captured.lock().unwrap() = Some(manifest.clone());
+                let total: u64 = manifest.files.iter().map(|f| f.size).sum();
+                let resumed_bytes: u64 = ctx.resume.iter().map(|r| r.offset).sum();
+                tracing::info!(request_id, remote = %remote, task = %manifest.task_id, "收到传输请求，等待用户决定");
+                let _ = handle.emit(
+                    "incoming-request",
+                    serde_json::json!({
+                        "request_id": request_id,
+                        "remote_device_id": remote,
+                        "task_id": manifest.task_id,
+                        "files": manifest.files.iter().map(|f| serde_json::json!({
+                            "name": f.name, "size": f.size,
+                        })).collect::<Vec<_>>(),
+                        "total_bytes": total,
+                        "resumed_bytes": resumed_bytes,
+                        "conflicts": ctx.conflicts,
+                    }),
+                );
+                // 等待用户决定（60 秒超时默认拒绝；1=覆盖接受 2=重命名接受 其余=拒绝）
+                let decision = tokio::time::timeout(REQUEST_TIMEOUT, rx).await;
+                tracing::info!(request_id, ?decision, "接收请求决策结果");
+                use transora_core::connectivity::transfer::AcceptPolicy;
+                match decision {
+                    Ok(Ok(1)) => AcceptPolicy::Accept,
+                    Ok(Ok(2)) => AcceptPolicy::RenameNew,
+                    _ => AcceptPolicy::Reject,
+                }
+            })
+                as std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = transora_core::connectivity::transfer::AcceptPolicy,
+                            > + Send,
+                    >,
+                >
+        };
+
+        let result = connectivity::transfer::run_recv_v2(&conn, &receive_dir, decide).await;
+        state.pending_requests.lock().unwrap().remove(&request_id);
+        match result {
+            Ok((outcome, _received)) => {
+                // 入库（接收历史；文件信息来自 manifest）
+                let manifest_files = captured
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|m| m.files.clone())
+                    .unwrap_or_default();
+                if let Ok(db) = state.db() {
+                    let records: Vec<transfers::FileRecord> = manifest_files
+                        .iter()
+                        .map(|f| transfers::FileRecord {
+                            name: f.name.clone(),
+                            size: f.size,
+                            sha256: f.sha256.clone(),
+                            source_path: None,
+                        })
+                        .collect();
+                    let _ = transfers::record_task(
+                        &db,
+                        &outcome.task_id,
+                        "recv",
+                        &remote,
+                        "远端设备",
+                        &records,
+                    );
+                    let _ = transfers::finish_task(&db, &outcome.task_id, true, None, "lan_direct");
+                }
+                let _ = handle.emit(
+                    "transfer-done",
+                    serde_json::json!({
+                        "task_id": outcome.task_id,
+                        "direction": "recv",
+                        "ok": true,
+                    }),
+                );
+            }
+            Err(e) => {
+                tracing::info!(remote = %remote, error_kind = %e.kind(), "传输失败或被拒绝");
+                // 有 manifest 时也要记录失败历史
+                if let Some(m) = captured.lock().unwrap().as_ref() {
+                    if let Ok(db) = state.db() {
+                        let records: Vec<transfers::FileRecord> = m
+                            .files
+                            .iter()
+                            .map(|f| transfers::FileRecord {
+                                name: f.name.clone(),
+                                size: f.size,
+                                sha256: f.sha256.clone(),
+                                source_path: None,
+                            })
+                            .collect();
+                        let _ = transfers::record_task(
+                            &db,
+                            &m.task_id,
+                            "recv",
+                            &remote,
+                            "远端设备",
+                            &records,
+                        );
+                        let kind = connectivity::transfer::connection_kind(&conn);
+                        let _ = transfers::finish_task(&db, &m.task_id, false, Some(&e), &kind);
+                    }
+                }
+            }
+        }
+    }
+
     // ===================== Tauri 命令 =====================
 
     /// 设备身份信息。
@@ -947,7 +1083,7 @@ pub mod app_lib {
         let handle_for_progress = app.clone();
         let s2 = s.clone();
         let task_id2 = task_id.clone();
-        let result = connectivity::transfer::run_send(&conn, &task_id2, files, move |p| {
+        let result = connectivity::transfer::run_send_v2(&conn, &task_id2, files, move |p| {
             let _ = handle_for_progress.emit(
                 "transfer-progress",
                 serde_json::json!({
@@ -1057,7 +1193,7 @@ pub mod app_lib {
         let conn = s
             .manager
             .endpoint()
-            .connect(addr, transora_core::TRANSFER_ALPN)
+            .connect(addr, transora_core::TRANSFER_V2_ALPN)
             .await
             .map_err(|e| format!("连接失败: {e}"))?;
         // 登记活跃任务（供取消），结束后移除

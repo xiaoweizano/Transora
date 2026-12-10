@@ -66,6 +66,12 @@
 - Android：进度取消按钮、接收文件保存到系统下载（MediaStore）、深链引用化
 - 中断集成测试改用 64MB 场景（适配流水线写缓冲）
 
+### V1.5 协议 v2：多文件并发（transora/transfer/2）
+- 任务级多流：控制流 Manifest/Ack/TaskResult + 每文件独立流（FileHeader/FileResult）
+- 发送并发窗口 4；接收端每流独立流水线；一致性校验（文件级 vs 任务级）
+- 设备间传输切 v2（Tauri/FFI）；浏览器会话保持 v1
+- 100×1MiB：23.5 → 64.2 MiB/s（+173%）；v2 集成测试 4/4（并发/单文件/续传）
+
 ### V1.2 Spike C（UniFFI）
 - uniffi 0.33 proc-macro 导出：身份/路径校验/协议编码/结构化错误，Windows 编译通过
 - Kotlin 绑定生成被 DLP 阻塞（askama 模板），CI `uniffi-android-spike` job 兜底

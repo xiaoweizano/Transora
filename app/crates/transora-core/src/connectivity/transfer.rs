@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{Result, TransoraError};
 use crate::protocol::{
@@ -433,7 +433,7 @@ fn part_path(base_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 /// （磁盘顺序读，Spike D 实测 ~3 GB/s），再以 append 接收后续字节。
 /// `rename = Some(true)` 时冲突目标自动重命名（`name (1).ext`），
 /// 不覆盖已有文件；`None` 时保持原覆盖语义（用户已在弹窗确认）。
-async fn recv_one_file(
+pub(crate) async fn recv_one_file(
     recv: &mut iroh::endpoint::RecvStream,
     f: &ManifestFile,
     base_dir: &std::path::Path,
@@ -611,4 +611,426 @@ impl ProtocolMessage {
             files: m.files.clone(),
         }
     }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// 协议 v2：任务级多流并发（transora/transfer/2）
+//
+// 控制流（第一条 bi 流）：Manifest → Ack（同 v1 语义）→ … → TaskResult。
+// 每个文件一条独立 bi 流：FileHeader{task_id, file_index} → 裸字节 → finish，
+// 接收端校验后回 FileResult{file_index, verified}。
+//
+// 并发度：MAX_INFLIGHT_FILES（发送端）；接收端每流独立处理（流水线写线程）。
+// 兼容：v1 保留（浏览器会话、旧版本）；v2 与 v1 的 manifest/Ack/TaskResult
+// 结构一致，仅流结构不同。协议文档 §11。
+// ══════════════════════════════════════════════════════════════════
+
+/// v2 并发文件流上限。
+pub const MAX_INFLIGHT_FILES: usize = 4;
+
+/// 文件流首帧。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct FileHeader {
+    pub task_id: String,
+    pub file_index: usize,
+}
+
+/// 单文件结果（文件流尾帧）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct FileResult {
+    pub file_index: usize,
+    pub verified: bool,
+    pub reason: Option<String>,
+}
+
+fn encode_v2<T: serde::Serialize>(v: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(v).map_err(|e| TransoraError::Protocol(e.to_string()))
+}
+
+struct FileStreamOutcome {
+    index: usize,
+    name: String,
+    size: u64,
+    skip: u64,
+    verified: bool,
+}
+
+/// 发送端（v2）：任务级多流并发。
+pub async fn run_send_v2(
+    conn: &iroh::endpoint::Connection,
+    task_id: &str,
+    files: Vec<(PathBuf, String)>,
+    mut on_progress: impl FnMut(SessionProgress) + Send,
+) -> Result<TaskOutcome> {
+    let manifest = crate::transfer::Sender::build_manifest(task_id, &files)?;
+    let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
+
+    // 控制流：Manifest → Ack
+    let (mut ctl_send, mut ctl_recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| TransoraError::Connection(format!("打开流失败: {e}")))?;
+    send_msg(&mut ctl_send, &ProtocolMessage::from_manifest(&manifest)).await?;
+    let ack = read_msg(&mut ctl_recv).await?;
+    let resume_map: HashMap<String, u64> = match &ack {
+        ProtocolMessage::Ack { accept: true, resume, .. } => resume
+            .iter()
+            .filter(|r| r.offset > 0)
+            .map(|r| (r.name.clone(), r.offset))
+            .collect(),
+        ProtocolMessage::Ack { accept: false, reason, .. } => {
+            return Err(TransoraError::Rejected {
+                reason: reason.clone().unwrap_or_else(|| "接收方拒绝".into()),
+            });
+        }
+        other => return Err(TransoraError::Protocol(format!("期待 Ack, 收到 {other:?}"))),
+    };
+    let connection = connection_kind(conn);
+
+    // 并发文件流：滑窗调度
+    let mut handles: Vec<tokio::task::JoinHandle<Result<FileStreamOutcome>>> =
+        Vec::with_capacity(files.len());
+    let mut pending: Vec<(usize, &(PathBuf, String))> = files.iter().enumerate().collect();
+    let mut done_bytes: u64 = 0;
+    let mut all_file_verified = true;
+    while !pending.is_empty() || !handles.is_empty() {
+        while handles.len() < MAX_INFLIGHT_FILES {
+            let Some((index, (path, rel_name))) = pending.pop() else { break };
+            let conn = conn.clone();
+            let task_id = task_id.to_string();
+            let rel_name = rel_name.clone();
+            let meta = manifest.files[index].clone();
+            let skip = resume_map
+                .get(&rel_name)
+                .copied()
+                .filter(|off| *off > 0 && *off < meta.size)
+                .unwrap_or(0);
+            let path = path.clone();
+            handles.push(tokio::spawn(async move {
+                send_file_stream(&conn, &task_id, index, &path, &rel_name, &meta, skip).await
+            }));
+        }
+        // 等待最早完成的句柄（保序取出）
+        let h = handles.remove(0);
+        let res = h
+            .await
+            .map_err(|e| TransoraError::Connection(format!("{e}")))??;
+        all_file_verified &= res.verified;
+        done_bytes += res.size - res.skip;
+        on_progress(SessionProgress {
+            task_id: task_id.to_string(),
+            file_index: res.index,
+            file_name: res.name,
+            file_bytes: res.size,
+            total_files: manifest.files.len(),
+            total_bytes,
+            done_bytes,
+            resumed: res.skip,
+        });
+    }
+
+    // 控制流收 TaskResult（文件级失败也由接收端汇总为 verified=false）
+    let result = read_msg(&mut ctl_recv).await?;
+    match result {
+        ProtocolMessage::TaskResult { verified, reason } => {
+            // 协议一致性：任务级结果必须与文件级结果一致（不得静默失配）
+            if verified != all_file_verified {
+                return Err(TransoraError::Protocol(
+                    "文件级结果与任务级结果不一致".into(),
+                ));
+            }
+            Ok(TaskOutcome {
+                task_id: task_id.to_string(),
+                verified,
+                reason,
+                connection,
+                files: manifest.files.clone(),
+            })
+        }
+        other => Err(TransoraError::Protocol(format!(
+            "期待 TaskResult, 收到 {other:?}"
+        ))),
+    }
+}
+
+/// 发送单文件流（v2）。
+async fn send_file_stream(
+    conn: &iroh::endpoint::Connection,
+    task_id: &str,
+    index: usize,
+    path: &PathBuf,
+    rel_name: &str,
+    meta: &crate::protocol::ManifestFile,
+    skip: u64,
+) -> Result<FileStreamOutcome> {
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| TransoraError::Connection(format!("打开流失败: {e}")))?;
+    let header = encode_v2(&FileHeader {
+        task_id: task_id.to_string(),
+        file_index: index,
+    })?;
+    write_frame(&mut send, &header).await?;
+
+    let mut fh = tokio::fs::File::open(path).await.map_err(TransoraError::Io)?;
+    if skip > 0 {
+        use tokio::io::AsyncSeekExt;
+        fh.seek(std::io::SeekFrom::Start(skip))
+            .await
+            .map_err(TransoraError::Io)?;
+    }
+    let mut buf = vec![0u8; crate::transfer::RECV_BUF_SIZE];
+    let mut remaining = meta.size - skip;
+    while remaining > 0 {
+        let n = tokio::io::AsyncReadExt::read(&mut fh, &mut buf)
+            .await
+            .map_err(TransoraError::Io)?;
+        if n == 0 {
+            break;
+        }
+        send.write_all(&buf[..n])
+            .await
+            .map_err(|e| TransoraError::Connection(format!("发送数据失败: {e}")))?;
+        remaining -= n as u64;
+    }
+    let _ = send.finish();
+    let res_body = read_frame(&mut recv).await?;
+    let res: FileResult = serde_json::from_slice(&res_body)
+        .map_err(|e| TransoraError::Protocol(format!("文件结果解析失败: {e}")))?;
+    if res.file_index != index {
+        return Err(TransoraError::Protocol("文件索引不匹配".into()));
+    }
+    Ok(FileStreamOutcome {
+        index,
+        name: rel_name.to_string(),
+        size: meta.size,
+        skip,
+        verified: res.verified,
+    })
+}
+
+/// 接收端（v2）：控制流处理 + 并发文件流接收。
+pub async fn run_recv_v2(
+    conn: &iroh::endpoint::Connection,
+    base_dir: &std::path::Path,
+    decide: impl FnOnce(IncomingContext) -> futures_util_boxed::PolicyFuture,
+) -> Result<(TaskOutcome, Vec<String>)> {
+    let (mut ctl_send, mut ctl_recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| TransoraError::Connection(format!("接受流失败: {e}")))?;
+    let manifest_body = read_frame(&mut ctl_recv).await?;
+    let msg = protocol::decode(&manifest_body)?;
+    let ProtocolMessage::Manifest {
+        protocol_version,
+        task_id,
+        files,
+    } = msg
+    else {
+        return Err(TransoraError::Protocol("首个消息必须是 Manifest".into()));
+    };
+    if let Err(e) = protocol::validate_manifest(
+        protocol_version,
+        &files,
+        MAX_FILES_PER_TASK,
+        MAX_SINGLE_FILE_BYTES,
+    ) {
+        send_msg(
+            &mut ctl_send,
+            &ProtocolMessage::Ack {
+                accept: false,
+                reason: Some(e.to_string()),
+                resume: Vec::new(),
+            },
+        )
+        .await?;
+        let _ = ctl_send.finish();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        return Err(e);
+    }
+    let manifest = Arc::new(TransferManifest {
+        protocol_version,
+        task_id,
+        files: files.clone(),
+    });
+
+    let resume: Vec<protocol::ResumeFile> = files
+        .iter()
+        .filter_map(|f| {
+            let part = part_path(base_dir, &f.name);
+            let size = std::fs::metadata(&part).ok()?.len();
+            (size > 0 && size < f.size).then(|| protocol::ResumeFile {
+                name: f.name.clone(),
+                offset: size,
+            })
+        })
+        .collect();
+    let resume_map: HashMap<String, u64> =
+        resume.iter().map(|r| (r.name.clone(), r.offset)).collect();
+    let conflicts: Vec<String> = files
+        .iter()
+        .filter(|f| {
+            crate::paths::safe_target_path(base_dir, &f.name)
+                .map(|p| p.exists())
+                .unwrap_or(false)
+        })
+        .map(|f| f.name.clone())
+        .collect();
+    let need: u64 = files
+        .iter()
+        .map(|f| f.size.saturating_sub(resume_map.get(&f.name).copied().unwrap_or(0)))
+        .sum();
+    if let Err(e) = crate::transfer::check_disk_space(base_dir, need) {
+        send_msg(
+            &mut ctl_send,
+            &ProtocolMessage::Ack {
+                accept: false,
+                reason: Some(e.to_string()),
+                resume: Vec::new(),
+            },
+        )
+        .await?;
+        let _ = ctl_send.finish();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        return Err(e);
+    }
+
+    let connection = connection_kind(conn);
+    let policy = decide(IncomingContext {
+        manifest: manifest.clone(),
+        resume: resume.clone(),
+        conflicts,
+    })
+    .await;
+    let policy_code = match policy {
+        AcceptPolicy::Accept => 1u8,
+        AcceptPolicy::RenameNew => 2u8,
+        AcceptPolicy::Reject => {
+            send_msg(
+                &mut ctl_send,
+                &ProtocolMessage::Ack {
+                    accept: false,
+                    reason: Some("接收方拒绝了本次传输".into()),
+                    resume: Vec::new(),
+                },
+            )
+            .await?;
+            let _ = ctl_send.finish();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            return Err(TransoraError::Rejected {
+                reason: "用户拒绝".into(),
+            });
+        }
+    };
+    send_msg(
+        &mut ctl_send,
+        &ProtocolMessage::Ack {
+            accept: true,
+            reason: None,
+            resume,
+        },
+    )
+    .await?;
+
+    // 并发接收：每文件流独立任务，共享完成计数
+    let completed = Arc::new(Mutex::new(HashMap::<usize, bool>::new()));
+    let received_paths = Arc::new(Mutex::new(HashMap::<usize, String>::new()));
+    let expected = files.len();
+    let mut handled = 0usize;
+    while handled < expected {
+        let (mut fsend, mut frecv) = match conn.accept_bi().await {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        handled += 1;
+        let Ok(header_body) = read_frame(&mut frecv).await else { continue };
+        let Ok(header) = serde_json::from_slice::<FileHeader>(&header_body) else { continue };
+        let Some(meta) = manifest.files.get(header.file_index).cloned() else { continue };
+        let skip = resume_map.get(&meta.name).copied().unwrap_or(0);
+        let rename = (policy_code == 2).then_some(true).filter(|_| skip == 0);
+        let completed = completed.clone();
+        let received_paths = received_paths.clone();
+        let base_dir = base_dir.to_path_buf();
+        tokio::spawn(async move {
+            let outcome = recv_one_file(&mut frecv, &meta, &base_dir, skip, rename).await;
+            let verified = outcome.is_ok();
+            let reason = match &outcome {
+                Ok(_) => None,
+                Err(e) => Some(e.user_message()),
+            };
+            if let Ok(p) = outcome {
+                received_paths
+                    .lock()
+                    .unwrap()
+                    .insert(header.file_index, p.display().to_string());
+            }
+            completed.lock().unwrap().insert(header.file_index, verified);
+            let res = encode_v2(&FileResult {
+                file_index: header.file_index,
+                verified,
+                reason,
+            })
+            .unwrap_or_default();
+            let _ = write_frame(&mut fsend, &res).await;
+            let _ = fsend.finish();
+        });
+    }
+
+    // 等待所有文件流任务完成（超时保护：最长 5 分钟静默）
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    loop {
+        {
+            let c = completed.lock().unwrap();
+            if c.len() >= expected {
+                break;
+            }
+        }
+        if tokio::time::Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+
+    let (verified, missing) = {
+        let c = completed.lock().unwrap();
+        let all = c.len() >= expected && c.values().all(|v| *v);
+        (all, c.len() < expected)
+    };
+    send_msg(
+        &mut ctl_send,
+        &ProtocolMessage::TaskResult {
+            verified,
+            reason: (!verified).then(|| {
+                if missing {
+                    "部分文件未完成".to_string()
+                } else {
+                    "部分文件校验失败".to_string()
+                }
+            }),
+        },
+    )
+    .await?;
+    let _ = ctl_send.finish();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let mut received = Vec::with_capacity(expected);
+    {
+        let rp = received_paths.lock().unwrap();
+        for i in 0..expected {
+            if let Some(p) = rp.get(&i) {
+                received.push(p.clone());
+            }
+        }
+    }
+    Ok((
+        TaskOutcome {
+            task_id: manifest.task_id.clone(),
+            verified,
+            reason: None,
+            connection,
+            files: manifest.files.clone(),
+        },
+        received,
+    ))
 }

@@ -379,7 +379,7 @@ impl TransoraCore {
         }
         let conn = manager
             .endpoint()
-            .connect(addr, transora_core::TRANSFER_ALPN)
+            .connect(addr, transora_core::TRANSFER_V2_ALPN)
             .await
             .map_err(|e| FfiError::Connection {
                 reason: format!("连接失败: {e}"),
@@ -395,7 +395,7 @@ impl TransoraCore {
             .unwrap()
             .insert(task_id.clone(), paths.clone());
         let inner_ev = inner.clone();
-        let result = connectivity::transfer::run_send(&conn, &task_id, files, move |p| {
+        let result = connectivity::transfer::run_send_v2(&conn, &task_id, files, move |p| {
             inner_ev.emit(
                 "transfer-progress",
                 serde_json::json!({
@@ -600,8 +600,10 @@ async fn accept_loop(inner: Arc<Inner>, manager: Arc<connectivity::ConnectionMan
             let alpn = conn.alpn().to_vec();
             if alpn == pairing::PAIRING_ALPN {
                 handle_pairing(inner2, manager2, conn).await;
+            } else if alpn == transora_core::TRANSFER_V2_ALPN {
+                handle_transfer(inner2, conn, true).await;
             } else if alpn == transora_core::TRANSFER_ALPN {
-                handle_transfer(inner2, conn).await;
+                handle_transfer(inner2, conn, false).await;
             }
         });
     }
@@ -648,7 +650,7 @@ async fn handle_pairing(
     let _ = manager;
 }
 
-async fn handle_transfer(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
+async fn handle_transfer(inner: Arc<Inner>, conn: iroh::endpoint::Connection, v2: bool) {
     let remote = conn.remote_id().to_string();
     let receive_dir = inner.receive_dir.lock().unwrap().clone();
     let (request_id, rx) = {
@@ -691,7 +693,11 @@ async fn handle_transfer(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
         >
     };
     let inner_done = inner.clone();
-    let result = connectivity::transfer::run_recv(&conn, &receive_dir, decide).await;
+    let result = if v2 {
+        connectivity::transfer::run_recv_v2(&conn, &receive_dir, decide).await
+    } else {
+        connectivity::transfer::run_recv(&conn, &receive_dir, decide).await
+    };
     inner.pending.lock().unwrap().remove(&request_id);
     match result {
         Ok((outcome, received)) => {

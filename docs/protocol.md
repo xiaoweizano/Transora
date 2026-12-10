@@ -156,3 +156,30 @@ dir=浏览器→桌面（上传）。桌面端对每次传输都弹出接收确�
 - 浏览器关闭标签页即断开会话，未完成传输在桌面端保留 `.part`（重试可续传）；
 - 大文件分块与内存上限由 Web 客户端侧处理（wasm 客户端目前整文件发送，分块为后续优化）；
 - SHA-256 由浏览器 WebCrypto 计算后传入。
+
+## 11. 协议 v2：任务级多流并发（ALPN `transora/transfer/2`）
+
+设备间传输默认使用 v2；浏览器会话（§10）保持 v1。
+
+### 结构
+
+- **控制流**（首条 bi 流）：`Manifest` → `Ack`（含续传 offset，同 §3 语义）→ … → `TaskResult`
+- **文件流**（每文件一条 bi 流）：
+  - 发送端首帧 `FileHeader {task_id, file_index}`，随后为裸字节（`size - resume_offset`），然后 finish；
+  - 接收端按 manifest 校验 → 原子落盘 → 尾帧 `FileResult {file_index, verified, reason}`。
+
+### 并发与顺序
+
+- 发送端并发窗口 `MAX_INFLIGHT_FILES = 4`；接收端每条文件流独立处理
+  （每文件写线程流水线，见 §4）。
+- 文件顺序不保证；任务成功 = 全部文件 `FileResult.verified=true` 且
+  `TaskResult.verified=true`（两者不一致视为协议错误）。
+- 接收确认（decide）、磁盘预检、冲突策略、续传探测均发生在控制流 Manifest 之后，
+  与 v1 完全一致。
+
+### 与 v1 的关系
+
+- 消息体（Manifest/Ack/TaskResult）结构不变；差异仅在流组织。
+- v1 保留：浏览器会话、旧客户端互通；服务端按 ALPN 分发。
+- 未知/缺失文件流：接收端等待全部 `expected` 条文件流（300 秒保护），
+  缺失时 `TaskResult.verified=false`（reason「部分文件未完成」）。

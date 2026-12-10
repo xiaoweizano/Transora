@@ -34,6 +34,7 @@ impl ConnectionManager {
             .secret_key(secret)
             .alpns(vec![
                 crate::TRANSFER_ALPN.to_vec(),
+                crate::TRANSFER_V2_ALPN.to_vec(),
                 pairing::PAIRING_ALPN.to_vec(),
                 browser_session::BROWSER_SESSION_ALPN.to_vec(),
             ]);

@@ -272,6 +272,12 @@ pub mod app_lib {
                 set_device_alias,
                 set_device_favorite,
                 clear_history,
+                list_groups,
+                create_group,
+                delete_group,
+                add_device_to_group,
+                remove_device_from_group,
+                export_history,
                 create_browser_invite,
                 list_browser_sessions,
                 revoke_browser_session,
@@ -1423,6 +1429,70 @@ pub mod app_lib {
     fn clear_history(state: tauri::State<'_, Arc<AppState>>) -> Result<usize, String> {
         let db = state.inner().db().map_err(|e| e.to_string())?;
         transfers::clear_all(&db).map_err(|e| e.to_string())
+    }
+
+    /// 设备组列表。
+    #[tauri::command]
+    fn list_groups(state: tauri::State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        let groups = transora_core::store::groups::list(&db).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!(groups))
+    }
+
+    /// 创建设备组。
+    #[tauri::command]
+    fn create_group(
+        state: tauri::State<'_, Arc<AppState>>,
+        name: String,
+    ) -> Result<String, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        transora_core::store::groups::create(&db, &name).map_err(|e| e.to_string())
+    }
+
+    /// 删除设备组。
+    #[tauri::command]
+    fn delete_group(
+        state: tauri::State<'_, Arc<AppState>>,
+        group_id: String,
+    ) -> Result<bool, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        transora_core::store::groups::delete(&db, &group_id).map_err(|e| e.to_string())
+    }
+
+    /// 设备加入组。
+    #[tauri::command]
+    fn add_device_to_group(
+        state: tauri::State<'_, Arc<AppState>>,
+        group_id: String,
+        device_id: String,
+    ) -> Result<bool, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        transora_core::store::groups::add_device(&db, &group_id, &device_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 设备移出组。
+    #[tauri::command]
+    fn remove_device_from_group(
+        state: tauri::State<'_, Arc<AppState>>,
+        group_id: String,
+        device_id: String,
+    ) -> Result<bool, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        transora_core::store::groups::remove_device(&db, &group_id, &device_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 导出历史 JSON 到指定路径。
+    #[tauri::command]
+    fn export_history(
+        state: tauri::State<'_, Arc<AppState>>,
+        path: String,
+    ) -> Result<usize, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        let json = transfers::export_json(&db).map_err(|e| e.to_string())?;
+        std::fs::write(&path, json.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(json.len())
     }
 
     /// 生成浏览器一次性邀请（V1.1）。

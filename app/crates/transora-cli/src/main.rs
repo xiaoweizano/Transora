@@ -14,10 +14,10 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 
 use iroh::{EndpointAddr, TransportAddr};
+use transora_core::connectivity::discovery;
 use transora_core::connectivity::transfer::{
     run_recv_v2, run_send_v2, AcceptPolicy, IncomingContext,
 };
-use transora_core::connectivity::discovery;
 use transora_core::identity::DeviceIdentity;
 use transora_core::store::transfers;
 use transora_core::TRANSFER_V2_ALPN;
@@ -117,8 +117,8 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Discover { seconds } => {
-            let sock = discovery::open_listen_socket()
-                .context("监听发现端口失败（可能已有实例占用）")?;
+            let sock =
+                discovery::open_listen_socket().context("监听发现端口失败（可能已有实例占用）")?;
             println!("监听局域网广播 {seconds} 秒…");
             let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
             while std::time::Instant::now() < deadline {
@@ -126,7 +126,10 @@ async fn run(cli: Cli) -> Result<()> {
                     if d.payload.device_id != identity.device_id().to_string() {
                         println!(
                             "{}\t{}\t{}\t{}",
-                            d.payload.device_id, d.payload.display_name, d.payload.platform, d.source_ip
+                            d.payload.device_id,
+                            d.payload.display_name,
+                            d.payload.platform,
+                            d.source_ip
                         );
                     }
                 } else {
@@ -362,4 +365,3 @@ async fn build_endpoint_with_port(
     }
     Ok(endpoint)
 }
-

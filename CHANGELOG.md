@@ -79,6 +79,12 @@
   白名单自动接收；同机双进程端到端验证（拒绝/自动接收/校验一致）
 - docs/relay-deployment.md：自托管 Relay 部署/指标/企业注意
 
+### V1.5 补齐：设备组与历史导出
+- 迁移 v5：device_groups/device_group_members（级联删除）
+- groups 模块 CRUD；历史 export_json
+- Tauri：list/create/delete_group、add/remove_device_to_group、export_history
+- UI：设备组卡片（创建/删除/成员展示）、设备行分组按钮、历史导出按钮
+
 ### V2.0 预研：控制面设计稿
 - docs/design/control-plane.md：领域模型/API/策略执行模型/认证/部署/非目标（未实现）
 

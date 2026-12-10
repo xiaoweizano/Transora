@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useRef, useState } from "react";
 
@@ -94,6 +94,9 @@ export default function App() {
   const [dragging, setDragging] = useState<boolean>(false);
   const [browserInvite, setBrowserInvite] = useState<string>("");
   const [historyFilter, setHistoryFilter] = useState<"all" | "send" | "recv">("all");
+  const [groups, setGroups] = useState<
+    { group_id: string; name: string; device_ids: string[] }[]
+  >([]);
   const [browserSessions, setBrowserSessions] = useState<
     { session_id: string; browser: string; expires_at: number }[]
   >([]);
@@ -107,6 +110,11 @@ export default function App() {
     invoke<Device[]>("list_devices").then(setDevices).catch(() => {});
   const refreshHistory = () =>
     invoke<HistoryItem[]>("list_transfers", { limit: 20 }).then(setHistory).catch(() => {});
+  const refreshGroups = () =>
+    invoke<{ group_id: string; name: string; device_ids: string[] }[]>("list_groups")
+      .then(setGroups)
+      .catch(() => {});
+
   const refreshBrowserSessions = () =>
     invoke<{ session_id: string; browser: string; expires_at: number }[]>(
       "list_browser_sessions"
@@ -128,6 +136,7 @@ export default function App() {
       .catch(() => {});
     refreshDevices();
     refreshHistory();
+    refreshGroups();
     refreshBrowserSessions();
 
     // 拖放发送：拖入文件到窗口 → 直接向当前选中设备发送
@@ -176,6 +185,45 @@ export default function App() {
     dragUnlisten.then((un) => unlisteners.current.push(un)).catch(() => {});
     return () => unlisteners.current.forEach((u) => u());
   }, []);
+
+  const createGroup = async () => {
+    const name = window.prompt("新设备组名称");
+    if (!name || !name.trim()) return;
+    await invoke("create_group", { name });
+    refreshGroups();
+  };
+
+  const deleteGroup = async (groupId: string) => {
+    await invoke("delete_group", { groupId });
+    refreshGroups();
+  };
+
+  const assignToGroup = async (d: Device) => {
+    const name = window.prompt("加入设备组（输入已有组名或新组名）");
+    if (!name || !name.trim()) return;
+    let group = groups.find((g) => g.name === name.trim());
+    if (!group) {
+      await invoke("create_group", { name: name.trim() });
+      await refreshGroups();
+      const fresh = await invoke<{ group_id: string; name: string; device_ids: string[] }[]>(
+        "list_groups"
+      );
+      setGroups(fresh);
+      group = fresh.find((g) => g.name === name.trim());
+    }
+    if (group) {
+      await invoke("add_device_to_group", { groupId: group.group_id, deviceId: d.device_id });
+      refreshGroups();
+    }
+  };
+
+  const exportHistory = async () => {
+    const path = await save({ title: "导出传输历史", defaultPath: "transora-history.json" });
+    if (typeof path !== "string") return;
+    await invoke("export_history", { path });
+    setToast({ ok: true, text: "历史已导出" });
+    setTimeout(() => setToast(null), 4000);
+  };
 
   const displayNameOf = (d: Device) => (d.alias && d.alias.trim() ? d.alias : d.display_name);
 
@@ -405,6 +453,9 @@ export default function App() {
                     <button className="btn-small" title="设置别名" onClick={() => editAlias(d)}>
                       别名
                     </button>
+                    <button className="btn-small" title="加入设备组" onClick={() => assignToGroup(d)}>
+                      分组
+                    </button>
                   </span>
                 </div>
               </li>
@@ -466,6 +517,9 @@ export default function App() {
                 <option value="send">仅发送</option>
                 <option value="recv">仅接收</option>
               </select>
+              <button className="btn-small" onClick={exportHistory}>
+                导出
+              </button>
               <button className="btn-small" onClick={clearHistory}>
                 清空历史
               </button>
@@ -512,6 +566,37 @@ export default function App() {
               </li>
               ))}
             {history.length === 0 && <li className="muted">暂无传输记录</li>}
+          </ul>
+        </section>
+
+        {/* 设备组 */}
+        <section className="card">
+          <div className="card-head">
+            <h3>设备组</h3>
+            <button className="btn-small" onClick={createGroup}>
+              新建组
+            </button>
+          </div>
+          <ul className="history">
+            {groups.map((g) => (
+              <li key={g.group_id}>
+                <span className="dir-recv">{g.name}</span>
+                <span className="muted">
+                  {g.device_ids.length
+                    ? g.device_ids
+                        .map((id) => {
+                          const d = devices.find((x) => x.device_id === id);
+                          return d ? displayNameOf(d) : id.slice(0, 8) + "…";
+                        })
+                        .join("、")
+                    : "（空）"}
+                </span>
+                <button className="btn-small" onClick={() => deleteGroup(g.group_id)}>
+                  删除
+                </button>
+              </li>
+            ))}
+            {groups.length === 0 && <li className="muted">暂无设备组</li>}
           </ul>
         </section>
 

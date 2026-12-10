@@ -133,11 +133,7 @@ async fn v2_resume_from_partial() {
     let p = src_dir.path().join("resume.bin");
     let content = write_random(&p, 512 * 1024);
     // 预置 200 KiB .part
-    std::fs::write(
-        base.path().join("resume.bin.part"),
-        &content[..200 * 1024],
-    )
-    .unwrap();
+    std::fs::write(base.path().join("resume.bin.part"), &content[..200 * 1024]).unwrap();
 
     let rx = spawn_receiver(&receiver, base.path().to_path_buf()).await;
     let conn = connect_with(&dialer, &receiver).await;

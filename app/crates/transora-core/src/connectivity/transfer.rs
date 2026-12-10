@@ -673,12 +673,20 @@ pub async fn run_send_v2(
     send_msg(&mut ctl_send, &ProtocolMessage::from_manifest(&manifest)).await?;
     let ack = read_msg(&mut ctl_recv).await?;
     let resume_map: HashMap<String, u64> = match &ack {
-        ProtocolMessage::Ack { accept: true, resume, .. } => resume
+        ProtocolMessage::Ack {
+            accept: true,
+            resume,
+            ..
+        } => resume
             .iter()
             .filter(|r| r.offset > 0)
             .map(|r| (r.name.clone(), r.offset))
             .collect(),
-        ProtocolMessage::Ack { accept: false, reason, .. } => {
+        ProtocolMessage::Ack {
+            accept: false,
+            reason,
+            ..
+        } => {
             return Err(TransoraError::Rejected {
                 reason: reason.clone().unwrap_or_else(|| "接收方拒绝".into()),
             });
@@ -695,7 +703,9 @@ pub async fn run_send_v2(
     let mut all_file_verified = true;
     while !pending.is_empty() || !handles.is_empty() {
         while handles.len() < MAX_INFLIGHT_FILES {
-            let Some((index, (path, rel_name))) = pending.pop() else { break };
+            let Some((index, (path, rel_name))) = pending.pop() else {
+                break;
+            };
             let conn = conn.clone();
             let task_id = task_id.to_string();
             let rel_name = rel_name.clone();
@@ -773,7 +783,9 @@ async fn send_file_stream(
     })?;
     write_frame(&mut send, &header).await?;
 
-    let mut fh = tokio::fs::File::open(path).await.map_err(TransoraError::Io)?;
+    let mut fh = tokio::fs::File::open(path)
+        .await
+        .map_err(TransoraError::Io)?;
     if skip > 0 {
         use tokio::io::AsyncSeekExt;
         fh.seek(std::io::SeekFrom::Start(skip))
@@ -879,7 +891,10 @@ pub async fn run_recv_v2(
         .collect();
     let need: u64 = files
         .iter()
-        .map(|f| f.size.saturating_sub(resume_map.get(&f.name).copied().unwrap_or(0)))
+        .map(|f| {
+            f.size
+                .saturating_sub(resume_map.get(&f.name).copied().unwrap_or(0))
+        })
         .sum();
     if let Err(e) = crate::transfer::check_disk_space(base_dir, need) {
         send_msg(
@@ -944,9 +959,15 @@ pub async fn run_recv_v2(
             Err(_) => break,
         };
         handled += 1;
-        let Ok(header_body) = read_frame(&mut frecv).await else { continue };
-        let Ok(header) = serde_json::from_slice::<FileHeader>(&header_body) else { continue };
-        let Some(meta) = manifest.files.get(header.file_index).cloned() else { continue };
+        let Ok(header_body) = read_frame(&mut frecv).await else {
+            continue;
+        };
+        let Ok(header) = serde_json::from_slice::<FileHeader>(&header_body) else {
+            continue;
+        };
+        let Some(meta) = manifest.files.get(header.file_index).cloned() else {
+            continue;
+        };
         let skip = resume_map.get(&meta.name).copied().unwrap_or(0);
         let rename = (policy_code == 2).then_some(true).filter(|_| skip == 0);
         let completed = completed.clone();
@@ -965,7 +986,10 @@ pub async fn run_recv_v2(
                     .unwrap()
                     .insert(header.file_index, p.display().to_string());
             }
-            completed.lock().unwrap().insert(header.file_index, verified);
+            completed
+                .lock()
+                .unwrap()
+                .insert(header.file_index, verified);
             let res = encode_v2(&FileResult {
                 file_index: header.file_index,
                 verified,

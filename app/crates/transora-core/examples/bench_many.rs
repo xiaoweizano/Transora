@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr};
-use transora_core::connectivity::transfer::{run_recv_v2, run_send_v2, AcceptPolicy, IncomingContext};
+use transora_core::connectivity::transfer::{
+    run_recv_v2, run_send_v2, AcceptPolicy, IncomingContext,
+};
 use transora_core::TRANSFER_V2_ALPN;
 
 async fn make_endpoint() -> Endpoint {
@@ -21,8 +23,14 @@ async fn make_endpoint() -> Endpoint {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
-    let count: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(100);
-    let kib: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1024);
+    let count: usize = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
+    let kib: usize = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1024);
     let size = kib * 1024;
 
     let src_dir = tempfile::tempdir()?;
@@ -90,7 +98,10 @@ async fn main() -> anyhow::Result<()> {
         total_bytes as f64 / 1024.0 / 1024.0,
         total_bytes as f64 / 1024.0 / 1024.0 / elapsed,
     );
-    println!("verified: send={} recv={}", outcome.verified, recv.0.verified);
+    println!(
+        "verified: send={} recv={}",
+        outcome.verified, recv.0.verified
+    );
     dialer.close().await;
     receiver.close().await;
     Ok(())

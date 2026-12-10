@@ -88,6 +88,23 @@ const MIGRATIONS: &[Migration] = &[
             ALTER TABLE devices ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
         "#,
     },
+    Migration {
+        version: 5,
+        name: "设备组（V1.5）",
+        sql: r#"
+            CREATE TABLE device_groups (
+                group_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE device_group_members (
+                group_id TEXT NOT NULL REFERENCES device_groups(group_id) ON DELETE CASCADE,
+                device_id TEXT NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+                PRIMARY KEY (group_id, device_id)
+            );
+            CREATE INDEX idx_group_members_device ON device_group_members(device_id);
+        "#,
+    },
 ];
 
 /// 打开数据库并应用迁移。
@@ -268,6 +285,101 @@ pub mod devices {
     }
 }
 
+/// 设备组（V1.5）：本地分组，便于批量选择目标。
+pub mod groups {
+    use rusqlite::{params, Connection};
+
+    use crate::error::{Result, TransoraError};
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    pub struct Group {
+        pub group_id: String,
+        pub name: String,
+        pub device_ids: Vec<String>,
+    }
+
+    /// 创建组（返回新组 ID）。
+    pub fn create(conn: &Connection, name: &str) -> Result<String> {
+        use rand::Rng;
+        let group_id = hex::encode(rand::rng().random::<[u8; 8]>());
+        conn.execute(
+            "INSERT INTO device_groups (group_id, name) VALUES (?1, ?2)",
+            params![group_id, name],
+        )
+        .map_err(TransoraError::Db)?;
+        Ok(group_id)
+    }
+
+    pub fn rename(conn: &Connection, group_id: &str, name: &str) -> Result<bool> {
+        let n = conn
+            .execute(
+                "UPDATE device_groups SET name = ?2 WHERE group_id = ?1",
+                params![group_id, name],
+            )
+            .map_err(TransoraError::Db)?;
+        Ok(n > 0)
+    }
+
+    pub fn delete(conn: &Connection, group_id: &str) -> Result<bool> {
+        let n = conn
+            .execute(
+                "DELETE FROM device_groups WHERE group_id = ?1",
+                params![group_id],
+            )
+            .map_err(TransoraError::Db)?;
+        Ok(n > 0)
+    }
+
+    pub fn add_device(conn: &Connection, group_id: &str, device_id: &str) -> Result<bool> {
+        conn.execute(
+            "INSERT OR IGNORE INTO device_group_members (group_id, device_id) VALUES (?1, ?2)",
+            params![group_id, device_id],
+        )
+        .map_err(TransoraError::Db)?;
+        Ok(true)
+    }
+
+    pub fn remove_device(conn: &Connection, group_id: &str, device_id: &str) -> Result<bool> {
+        let n = conn
+            .execute(
+                "DELETE FROM device_group_members WHERE group_id = ?1 AND device_id = ?2",
+                params![group_id, device_id],
+            )
+            .map_err(TransoraError::Db)?;
+        Ok(n > 0)
+    }
+
+    /// 全部组（含成员设备 ID）。
+    pub fn list(conn: &Connection) -> Result<Vec<Group>> {
+        let mut stmt = conn
+            .prepare("SELECT group_id, name FROM device_groups ORDER BY created_at ASC")
+            .map_err(TransoraError::Db)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(TransoraError::Db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (group_id, name) = row.map_err(TransoraError::Db)?;
+            let mut mstmt = conn
+                .prepare(
+                    "SELECT device_id FROM device_group_members WHERE group_id = ?1 ORDER BY device_id",
+                )
+                .map_err(TransoraError::Db)?;
+            let ids = mstmt
+                .query_map(params![group_id], |r| r.get::<_, String>(0))
+                .map_err(TransoraError::Db)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(TransoraError::Db)?;
+            out.push(Group {
+                group_id,
+                name,
+                device_ids: ids,
+            });
+        }
+        Ok(out)
+    }
+}
+
 /// 传输任务历史记录（transfers / transfer_files 表）。
 pub mod transfers {
     use rusqlite::{params, Connection};
@@ -401,6 +513,39 @@ pub mod transfers {
         Ok(n)
     }
 
+    /// 导出全部历史为 JSON 数组字符串（含文件明细；本地库由用户持有）。
+    pub fn export_json(conn: &Connection) -> Result<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT task_id, direction, remote_display_name, file_count, total_bytes,
+                        verified, status, error_kind, connection_type, started_at, finished_at
+                 FROM transfers ORDER BY started_at ASC",
+            )
+            .map_err(TransoraError::Db)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "task_id": r.get::<_, String>(0)?,
+                    "direction": r.get::<_, String>(1)?,
+                    "remote": r.get::<_, String>(2)?,
+                    "file_count": r.get::<_, i64>(3)?,
+                    "total_bytes": r.get::<_, i64>(4)?,
+                    "verified": r.get::<_, Option<i64>>(5)?,
+                    "status": r.get::<_, String>(6)?,
+                    "error_kind": r.get::<_, Option<String>>(7)?,
+                    "connection_type": r.get::<_, Option<String>>(8)?,
+                    "started_at": r.get::<_, Option<String>>(9)?,
+                    "finished_at": r.get::<_, Option<String>>(10)?,
+                }))
+            })
+            .map_err(TransoraError::Db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(TransoraError::Db)?);
+        }
+        Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".into()))
+    }
+
     /// 取发送任务记录的源路径（跨会话重试用；去重保序）。
     pub fn retry_paths(conn: &Connection, task_id: &str) -> Result<Vec<String>> {
         let mut stmt = conn
@@ -530,6 +675,48 @@ mod tests {
         assert!(devices::remove(&conn, "dev-a").unwrap());
         assert!(!devices::remove(&conn, "dev-a").unwrap());
         assert_eq!(devices::list(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn groups_lifecycle_and_export() {
+        let conn = open_in_memory_fresh();
+        devices::upsert(&conn, "dev-1", "甲", "windows").unwrap();
+        devices::upsert(&conn, "dev-2", "乙", "linux").unwrap();
+        let gid = groups::create(&conn, "办公室").unwrap();
+        groups::add_device(&conn, &gid, "dev-1").unwrap();
+        groups::add_device(&conn, &gid, "dev-1").unwrap(); // 幂等
+        groups::add_device(&conn, &gid, "dev-2").unwrap();
+        let list = groups::list(&conn).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].device_ids, vec!["dev-1", "dev-2"]);
+        assert!(groups::remove_device(&conn, &gid, "dev-1").unwrap());
+        assert_eq!(groups::list(&conn).unwrap()[0].device_ids, vec!["dev-2"]);
+        // 删除设备时成员级联清理
+        devices::remove(&conn, "dev-2").unwrap();
+        assert!(groups::list(&conn).unwrap()[0].device_ids.is_empty());
+        assert!(groups::rename(&conn, &gid, "家里").unwrap());
+        assert_eq!(groups::list(&conn).unwrap()[0].name, "家里");
+        assert!(groups::delete(&conn, &gid).unwrap());
+
+        // 导出（空与有数据）
+        assert_eq!(transfers::export_json(&conn).unwrap(), "[]");
+        transfers::record_task(
+            &conn,
+            "t-exp",
+            "send",
+            "dev-1",
+            "甲",
+            &[transfers::FileRecord {
+                name: "a".into(),
+                size: 1,
+                sha256: "00".repeat(32),
+                source_path: None,
+            }],
+        )
+        .unwrap();
+        let json = transfers::export_json(&conn).unwrap();
+        assert!(json.contains("t-exp"));
+        assert!(json.starts_with('['));
     }
 
     #[test]

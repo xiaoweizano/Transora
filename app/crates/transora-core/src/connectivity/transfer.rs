@@ -37,6 +37,31 @@ pub struct TaskOutcome {
     pub task_id: String,
     pub verified: bool,
     pub reason: Option<String>,
+    /// 实际连接路径：`lan_direct` / `p2p_direct` / `relay` / `unknown`
+    pub connection: String,
+}
+
+/// 判定连接的当前选中路径类型（产品语义）：
+/// - 直连 + 私有/链路本地地址 → `lan_direct`（局域网）
+/// - 直连 + 公网地址 → `p2p_direct`（互联网 P2P）
+/// - 经中继 → `relay`；无法判定 → `unknown`
+pub fn connection_kind(conn: &iroh::endpoint::Connection) -> String {
+    let paths = conn.paths();
+    let Some(selected) = paths.iter().find(|p| p.is_selected()) else {
+        return "unknown".into();
+    };
+    if selected.is_relay() {
+        return "relay".into();
+    }
+    if let iroh::TransportAddr::Ip(addr) = selected.remote_addr() {
+        let ip = addr.ip();
+        let private = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+        };
+        return if private { "lan_direct" } else { "p2p_direct" }.into();
+    }
+    "unknown".into()
 }
 
 /// 接收决策上下文（传给 UI/策略层）。
@@ -110,6 +135,9 @@ pub async fn run_send(
         other => return Err(TransoraError::Protocol(format!("期待 Ack, 收到 {other:?}"))),
     };
 
+    // 记录实际连接路径（在传输开始时采样）
+    let connection = connection_kind(conn);
+
     // 逐文件发送（有续传 offset 的文件 seek 跳过已收部分）
     let mut done_bytes: u64 = 0;
     for (i, (path, rel_name)) in files.iter().enumerate() {
@@ -167,6 +195,7 @@ pub async fn run_send(
             task_id: task_id.to_string(),
             verified,
             reason,
+            connection,
         }),
         other => Err(TransoraError::Protocol(format!(
             "期待 TaskResult, 收到 {other:?}"
@@ -325,6 +354,9 @@ pub async fn run_recv(
     )
     .await?;
 
+    // 记录实际连接路径（在传输开始时采样）
+    let connection = connection_kind(conn);
+
     // 逐文件接收：以 FileDone 为分界（续传文件 append；RenameNew 时冲突文件换名）
     let mut received = Vec::with_capacity(files.len());
     for f in &files {
@@ -364,6 +396,7 @@ pub async fn run_recv(
             task_id: manifest.task_id.clone(),
             verified: true,
             reason: None,
+            connection,
         },
         received,
     ))

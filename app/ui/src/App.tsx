@@ -59,6 +59,12 @@ interface HistoryItem {
   started_at: string | null;
 }
 
+const CONN_LABEL: Record<string, string> = {
+  lan_direct: "局域网直连",
+  p2p_direct: "P2P 直连",
+  relay: "加密中继",
+};
+
 function fmtBytes(n: number): string {
   if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
   if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
@@ -384,6 +390,9 @@ export default function App() {
                 </span>
                 <span className="muted">
                   {h.remote} · {h.file_count} 个文件 · {fmtBytes(h.total_bytes)}
+                  {CONN_LABEL[h.connection_type ?? ""]
+                    ? ` · ${CONN_LABEL[h.connection_type ?? ""]}`
+                    : ""}
                 </span>
                 <span
                   className={

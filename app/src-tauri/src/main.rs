@@ -563,8 +563,8 @@ pub mod app_lib {
                             "远端设备",
                             &records,
                         );
-                        let _ =
-                            transfers::finish_task(&db, &m.task_id, false, Some(&e), "lan_direct");
+                        let kind = connectivity::transfer::connection_kind(&conn);
+                        let _ = transfers::finish_task(&db, &m.task_id, false, Some(&e), &kind);
                     }
                 }
             }
@@ -830,7 +830,7 @@ pub mod app_lib {
                     &outcome.task_id,
                     outcome.verified,
                     None,
-                    "lan_direct",
+                    &outcome.connection,
                 );
                 let _ = handle.emit(
                     "transfer-done",
@@ -844,7 +844,8 @@ pub mod app_lib {
             }
             Err(e) => {
                 let db = s2.db().map_err(|e2| e2.to_string())?;
-                let _ = transfers::finish_task(&db, &task_id, false, Some(&e), "lan_direct");
+                let kind = connectivity::transfer::connection_kind(&conn);
+                let _ = transfers::finish_task(&db, &task_id, false, Some(&e), &kind);
                 let _ = handle.emit(
                     "transfer-done",
                     serde_json::json!({

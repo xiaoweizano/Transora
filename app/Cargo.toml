@@ -1,5 +1,7 @@
 [workspace]
 resolver = "2"
+# transora-ffi 暂为独立 crate（V1.2）：其 uniffi tokio 依赖需在线拉取一次后
+# 方可加入 workspace；CI 的 android-build job 按 manifest-path 独立构建。
 members = ["crates/transora-core", "src-tauri"]
 
 [workspace.package]

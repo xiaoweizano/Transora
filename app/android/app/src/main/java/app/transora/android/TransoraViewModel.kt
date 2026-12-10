@@ -1,0 +1,232 @@
+package app.transora.android
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import app.transora.ffi.FfiDevice
+import app.transora.ffi.FfiIdentity
+import app.transora.ffi.TransoraCore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+
+/** 接收请求（UI 弹窗）。 */
+data class IncomingRequest(
+    val requestId: Long,
+    val remoteDeviceId: String,
+    val taskId: String,
+    val totalBytes: Long,
+    val fileCount: Int,
+    val resumedBytes: Long,
+    val conflicts: List<String>,
+)
+
+/** 传输进度。 */
+data class TransferProgress(
+    val taskId: String,
+    val fileName: String,
+    val doneBytes: Long,
+    val totalBytes: Long,
+)
+
+/** UI 状态。 */
+data class AppUiState(
+    val identity: FfiIdentity? = null,
+    val devices: List<FfiDevice> = emptyList(),
+    val pairingCode: String? = null,
+    val incoming: IncomingRequest? = null,
+    val progress: TransferProgress? = null,
+    val toast: String? = null,
+    val history: List<JSONObject> = emptyList(),
+    val relayUrl: String = "",
+)
+
+/**
+ * V1.2 Android 核心 ViewModel：
+ * 封装 transora-ffi（UniFFI 生成的 Kotlin 绑定），事件通过轮询 takeEvents() 消费。
+ */
+class TransoraViewModel(app: Application) : AndroidViewModel(app) {
+    private var core: TransoraCore? = null
+    private val _ui = MutableStateFlow(AppUiState())
+    val ui: StateFlow<AppUiState> = _ui
+
+    private val prefs = app.getSharedPreferences("transora", Context.MODE_PRIVATE)
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dataDir = File(app.filesDir, "transora").apply { mkdirs() }
+            // UniFFI 原生库由 System.loadLibrary 加载（绑定生成时写入）
+            core = TransoraCore(dataDir.absolutePath)
+            val relay = prefs.getString("relay_url", "").orEmpty().ifBlank { null }
+            core?.start(relay)
+            _ui.value = _ui.value.copy(
+                identity = core?.identity(),
+                relayUrl = relay ?: "",
+            )
+            eventLoop()
+        }
+    }
+
+    /** 轮询事件队列（发现/配对/传输/接收请求）。 */
+    private suspend fun eventLoop() {
+        while (true) {
+            val events = withContext(Dispatchers.IO) { core?.takeEvents() ?: emptyList() }
+            for (raw in events) {
+                runCatching { JSONObject(raw) }.getOrNull()?.let(::handleEvent)
+            }
+            refreshDevices()
+            delay(1000)
+        }
+    }
+
+    private fun handleEvent(ev: JSONObject) {
+        when (ev.optString("kind")) {
+            "incoming-request" -> {
+                val conflicts = ev.optJSONArray("conflicts")?.let { arr ->
+                    (0 until arr.length()).map { arr.optString(it) }
+                } ?: emptyList()
+                _ui.value = _ui.value.copy(
+                    incoming = IncomingRequest(
+                        requestId = ev.optLong("request_id"),
+                        remoteDeviceId = ev.optString("remote_device_id"),
+                        taskId = ev.optString("task_id"),
+                        totalBytes = ev.optLong("total_bytes"),
+                        fileCount = ev.optInt("file_count"),
+                        resumedBytes = ev.optLong("resumed_bytes"),
+                        conflicts = conflicts,
+                    )
+                )
+            }
+            "transfer-progress" -> {
+                _ui.value = _ui.value.copy(
+                    progress = TransferProgress(
+                        taskId = ev.optString("task_id"),
+                        fileName = ev.optString("file_name"),
+                        doneBytes = ev.optLong("done_bytes"),
+                        totalBytes = ev.optLong("total_bytes"),
+                    )
+                )
+            }
+            "transfer-done" -> {
+                val ok = ev.optBoolean("ok")
+                _ui.value = _ui.value.copy(
+                    progress = null,
+                    toast = if (ok) "传输完成，完整性校验通过" else "传输失败",
+                )
+                refreshHistory()
+            }
+            "device-paired" -> {
+                _ui.value = _ui.value.copy(pairingCode = null, toast = "配对成功")
+            }
+        }
+    }
+
+    fun refreshDevices() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { core?.listDevices() }.onSuccess {
+                _ui.value = _ui.value.copy(devices = it)
+            }
+        }
+    }
+
+    fun refreshHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { core?.listTransfers(20u) }.onSuccess { list ->
+                _ui.value = _ui.value.copy(
+                    history = list.mapNotNull { runCatching { JSONObject(it) }.getOrNull() }
+                )
+            }
+        }
+    }
+
+    fun startPairing() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val code = core?.startPairing()
+            _ui.value = _ui.value.copy(pairingCode = code)
+        }
+    }
+
+    fun pairWith(deviceId: String, code: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { core?.pairWith(deviceId, code) }.onSuccess { ok ->
+                _ui.value = _ui.value.copy(
+                    toast = if (ok == true) "配对成功" else "配对被拒绝",
+                )
+                refreshDevices()
+            }.onFailure {
+                _ui.value = _ui.value.copy(toast = "配对失败：${it.message}")
+            }
+        }
+    }
+
+    fun respondIncoming(decision: UByte) {
+        val req = _ui.value.incoming ?: return
+        core?.respondIncoming(req.requestId.toUInt(), decision)
+        _ui.value = _ui.value.copy(incoming = null)
+    }
+
+    /**
+     * 发送 SAF 选择的文件（content:// URI 复制到应用缓存后交给核心层，
+     * Rust 层需要文件系统路径）。
+     */
+    fun sendFiles(deviceId: String, uris: List<Uri>) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            val paths = mutableListOf<String>()
+            for (uri in uris) {
+                runCatching {
+                    val name = queryDisplayName(ctx, uri) ?: "file"
+                    val dst = File(ctx.cacheDir, "outbox-$name")
+                    ctx.contentResolver.openInputStream(uri)?.use { input ->
+                        dst.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    paths += dst.absolutePath
+                }
+            }
+            if (paths.isEmpty()) {
+                _ui.value = _ui.value.copy(toast = "无法读取所选文件")
+                return@launch
+            }
+            runCatching { core?.sendFiles(deviceId, paths) }
+                .onSuccess {
+                    _ui.value = _ui.value.copy(toast = "发送完成")
+                }
+                .onFailure {
+                    _ui.value = _ui.value.copy(toast = "发送失败：${it.message}")
+                }
+            refreshHistory()
+        }
+    }
+
+    fun revokeDevice(deviceId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { core?.revokeDevice(deviceId) }
+            refreshDevices()
+        }
+    }
+
+    fun setRelay(url: String) {
+        prefs.edit().putString("relay_url", url).apply()
+        _ui.value = _ui.value.copy(toast = "Relay 配置已保存，重启应用后生效")
+    }
+
+    fun clearToast() {
+        _ui.value = _ui.value.copy(toast = null)
+    }
+
+    private fun queryDisplayName(ctx: Context, uri: Uri): String? =
+        ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) c.getString(idx) else null
+            } else null
+        }
+}

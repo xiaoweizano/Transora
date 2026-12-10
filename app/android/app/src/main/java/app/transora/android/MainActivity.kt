@@ -1,0 +1,232 @@
+package app.transora.android
+
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.weight
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme {
+                TransoraApp(viewModel = viewModel())
+            }
+        }
+    }
+}
+
+@Composable
+fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
+    val ui by viewModel.ui.collectAsState()
+
+    var selectedDevice by remember { mutableStateOf<String?>(null) }
+    var showPair by remember { mutableStateOf(false) }
+    var pairDeviceId by remember { mutableStateOf("") }
+    var pairCode by remember { mutableStateOf("") }
+    var relayInput by remember { mutableStateOf(ui.relayUrl) }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        val target = selectedDevice ?: run {
+            viewModel.clearToast()
+            return@rememberLauncherForActivityResult
+        }
+        if (uris.isNotEmpty()) viewModel.sendFiles(target, uris)
+    }
+
+    Scaffold { padding ->
+        Column(
+            modifier = Modifier
+                .padding(padding)
+                .padding(16.dp)
+                .fillMaxWidth()
+        ) {
+            // 身份
+            Text("Transora", style = MaterialTheme.typography.headlineMedium)
+            ui.identity?.let {
+                Text("本机：${it.displayName}", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "指纹 ${it.fingerprint.take(20)}…",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+
+            // 操作行
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { viewModel.startPairing() }) { Text("显示配对码") }
+                OutlinedButton(
+                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                    enabled = selectedDevice != null,
+                ) { Text("发送文件") }
+            }
+
+            ui.pairingCode?.let { code ->
+                Spacer(Modifier.height(8.dp))
+                Card {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("配对码：$code", style = MaterialTheme.typography.titleMedium)
+                        Text("120 秒内有效，在另一台设备输入", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Text("设备", style = MaterialTheme.typography.titleMedium)
+            LazyColumn(modifier = Modifier.weight(1f)) {
+                items(ui.devices) { d ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                    ) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(
+                                "${d.displayName}${if (d.online) " · 在线" else ""}",
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Text(
+                                "${d.platform ?: "?"} · ${if (d.trusted) "已配对" else "未配对"}",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = { selectedDevice = d.deviceId }) {
+                                    Text(if (selectedDevice == d.deviceId) "已选中 ✓" else "选中")
+                                }
+                                if (!d.trusted) {
+                                    TextButton(onClick = {
+                                        pairDeviceId = d.deviceId
+                                        showPair = true
+                                    }) { Text("配对") }
+                                } else {
+                                    TextButton(onClick = { viewModel.revokeDevice(d.deviceId) }) {
+                                        Text("撤销")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 进度
+            ui.progress?.let { p ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "${p.fileName}：${p.doneBytes}/${p.totalBytes}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+
+            // toast
+            ui.toast?.let {
+                Spacer(Modifier.height(8.dp))
+                Text(it, style = MaterialTheme.typography.bodySmall)
+            }
+
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = relayInput,
+                onValueChange = { relayInput = it },
+                label = { Text("Relay 地址（可选，浏览器/跨网需要）") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            TextButton(onClick = { viewModel.setRelay(relayInput) }) { Text("保存 Relay") }
+        }
+    }
+
+    // 接收确认弹窗（不静默接收）
+    ui.incoming?.let { req ->
+        AlertDialog(
+            onDismissRequest = { viewModel.respondIncoming(0u) },
+            title = { Text("收到传输请求") },
+            text = {
+                Column {
+                    Text("来自：${req.remoteDeviceId.take(16)}…")
+                    Text("文件数：${req.fileCount}，共 ${req.totalBytes} 字节")
+                    if (req.resumedBytes > 0) {
+                        Text("检测到未完成传输（已收 ${req.resumedBytes} 字节），接受后续传")
+                    }
+                    if (req.conflicts.isNotEmpty()) {
+                        Text("将覆盖 ${req.conflicts.size} 个已有文件")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { viewModel.respondIncoming(1u) }) { Text("覆盖接受") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (req.conflicts.isNotEmpty()) {
+                        TextButton(onClick = { viewModel.respondIncoming(2u) }) {
+                            Text("重命名接受")
+                        }
+                    }
+                    TextButton(onClick = { viewModel.respondIncoming(0u) }) { Text("拒绝") }
+                }
+            },
+        )
+    }
+
+    // 配对码输入弹窗
+    if (showPair) {
+        AlertDialog(
+            onDismissRequest = { showPair = false },
+            title = { Text("输入对方配对码") },
+            text = {
+                Column {
+                    Text("设备：${pairDeviceId.take(16)}…")
+                    OutlinedTextField(
+                        value = pairCode,
+                        onValueChange = { pairCode = it.filter(Char::isDigit).take(6) },
+                        label = { Text("6 位配对码") },
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.pairWith(pairDeviceId, pairCode)
+                    showPair = false
+                    pairCode = ""
+                }) { Text("连接配对") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPair = false }) { Text("取消") }
+            },
+        )
+    }
+}

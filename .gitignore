@@ -25,7 +25,8 @@ app/browser/pkg/
 
 # 本地实验产物
 poc/**/*.log
-poc/tmp/
+**/poc/**/tmp/
+poc/**/tmp/
 *.sqlite
 *.sqlite-journal
 *.sqlite-wal

@@ -90,6 +90,10 @@ export default function App() {
   const [showSettings, setShowSettings] = useState<boolean>(false);
   const [closeToTray, setCloseToTray] = useState<boolean>(true);
   const [dragging, setDragging] = useState<boolean>(false);
+  const [browserInvite, setBrowserInvite] = useState<string>("");
+  const [browserSessions, setBrowserSessions] = useState<
+    { session_id: string; browser: string; expires_at: number }[]
+  >([]);
   const unlisteners = useRef<UnlistenFn[]>([]);
   const selectedTargetRef = useRef<string>("");
   useEffect(() => {
@@ -100,6 +104,12 @@ export default function App() {
     invoke<Device[]>("list_devices").then(setDevices).catch(() => {});
   const refreshHistory = () =>
     invoke<HistoryItem[]>("list_transfers", { limit: 20 }).then(setHistory).catch(() => {});
+  const refreshBrowserSessions = () =>
+    invoke<{ session_id: string; browser: string; expires_at: number }[]>(
+      "list_browser_sessions"
+    )
+      .then(setBrowserSessions)
+      .catch(() => {});
 
   useEffect(() => {
     invoke<IdentityInfo>("get_identity").then(setIdentity).catch(() => {});
@@ -115,6 +125,7 @@ export default function App() {
       .catch(() => {});
     refreshDevices();
     refreshHistory();
+    refreshBrowserSessions();
 
     // 拖放发送：拖入文件到窗口 → 直接向当前选中设备发送
     const dragUnlisten = getCurrentWebviewWindow().onDragDropEvent((event) => {
@@ -142,6 +153,8 @@ export default function App() {
       listen<Device>("device-paired", () => refreshDevices()),
       listen<IncomingRequest>("incoming-request", (e) => setIncoming(e.payload)),
       listen<ProgressEvent>("transfer-progress", (e) => setProgress(e.payload)),
+      listen("browser-session-joined", () => refreshBrowserSessions()),
+      listen("browser-session-left", () => refreshBrowserSessions()),
       listen<TransferDone>("transfer-done", (e) => {
         setProgress(null);
         setToast({
@@ -255,6 +268,16 @@ export default function App() {
     if (!incoming) return;
     await invoke("respond_request", { requestId: incoming.request_id, decision });
     setIncoming(null);
+  };
+
+  const createBrowserInvite = async () => {
+    const r = await invoke<{ link: string }>("create_browser_invite", {});
+    setBrowserInvite(r.link);
+  };
+
+  const revokeBrowserSession = async (sessionId: string) => {
+    await invoke("revoke_browser_session", { sessionId });
+    refreshBrowserSessions();
   };
 
   const changeReceiveDir = async () => {
@@ -469,6 +492,37 @@ export default function App() {
               <p className="muted">
                 Relay 用于跨网络兜底转发（只转发加密流量）。修改后需重启生效。
               </p>
+              <div className="setting-row">
+                <span>浏览器临时会话（V1.1）</span>
+                <button className="btn-small" onClick={createBrowserInvite}>
+                  生成邀请链接
+                </button>
+              </div>
+              {browserInvite && (
+                <div className="browser-invite">
+                  <input readOnly value={browserInvite} onFocus={(e) => e.currentTarget.select()} />
+                  <span className="muted">链接 60 分钟内一次性有效</span>
+                </div>
+              )}
+              <ul className="history">
+                {browserSessions.map((bs) => (
+                  <li key={bs.session_id}>
+                    <span className="dir-recv">浏览器</span>
+                    <span className="muted">
+                      {bs.browser} · 到期 {new Date(bs.expires_at).toLocaleTimeString()}
+                    </span>
+                    <button
+                      className="btn-small"
+                      onClick={() => revokeBrowserSession(bs.session_id)}
+                    >
+                      撤销
+                    </button>
+                  </li>
+                ))}
+                {browserSessions.length === 0 && (
+                  <li className="muted">无活跃浏览器会话</li>
+                )}
+              </ul>
             </div>
           )}
         </section>
@@ -480,8 +534,13 @@ export default function App() {
           <div className="modal">
             <h2>收到传输请求</h2>
             <p className="muted">
-              来自设备 <b>{incoming.remote_device_id.slice(0, 16)}…</b>，共{" "}
-              {incoming.files.length} 个文件（{fmtBytes(incoming.total_bytes)}）：
+              来自{" "}
+              <b>
+                {incoming.remote_device_id === "browser"
+                  ? "浏览器会话"
+                  : incoming.remote_device_id.slice(0, 16) + "…"}
+              </b>
+              ，共 {incoming.files.length} 个文件（{fmtBytes(incoming.total_bytes)}）：
             </p>
             <ul className="file-list">
               {incoming.files.map((f) => (

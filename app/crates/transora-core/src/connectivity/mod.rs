@@ -3,6 +3,7 @@
 //! 本模块是 iroh 类型的唯一出口边界（ADR-0002）：其余模块不得直接依赖
 //! iroh 类型，便于未来网络栈替换。
 
+pub mod browser_session;
 pub mod discovery;
 pub mod pairing;
 pub mod transfer;
@@ -34,6 +35,7 @@ impl ConnectionManager {
             .alpns(vec![
                 crate::TRANSFER_ALPN.to_vec(),
                 pairing::PAIRING_ALPN.to_vec(),
+                browser_session::BROWSER_SESSION_ALPN.to_vec(),
             ]);
         builder = match relay_url {
             Some(url) => {

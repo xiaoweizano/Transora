@@ -442,3 +442,18 @@ body {
   z-index: 90;
   pointer-events: none;
 }
+
+.browser-invite {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0;
+}
+
+.browser-invite input {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-family: Consolas, monospace;
+}

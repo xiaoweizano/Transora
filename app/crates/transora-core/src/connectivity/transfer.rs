@@ -39,6 +39,8 @@ pub struct TaskOutcome {
     pub reason: Option<String>,
     /// 实际连接路径：`lan_direct` / `p2p_direct` / `relay` / `unknown`
     pub connection: String,
+    /// 任务文件清单（供调用方入库）
+    pub files: Vec<ManifestFile>,
 }
 
 /// 判定连接的当前选中路径类型（产品语义）：
@@ -86,7 +88,7 @@ pub enum AcceptPolicy {
 }
 
 /// 简易 boxed future（避免引入 futures 依赖）。
-pub(crate) mod futures_util_boxed {
+pub mod futures_util_boxed {
     use std::future::Future;
     use std::pin::Pin;
 
@@ -196,6 +198,7 @@ pub async fn run_send(
             verified,
             reason,
             connection,
+            files: manifest.files.clone(),
         }),
         other => Err(TransoraError::Protocol(format!(
             "期待 TaskResult, 收到 {other:?}"
@@ -217,7 +220,18 @@ pub async fn run_recv(
         .accept_bi()
         .await
         .map_err(|e| TransoraError::Connection(format!("接受流失败: {e}")))?;
+    let connection = connection_kind(conn);
+    run_recv_stream(&mut send, &mut recv, base_dir, decide, &connection).await
+}
 
+/// 流级接收（浏览器会话在同一连接上复用；协议语义完全一致）。
+pub async fn run_recv_stream(
+    send: &mut iroh::endpoint::SendStream,
+    recv: &mut iroh::endpoint::RecvStream,
+    base_dir: &std::path::Path,
+    decide: impl FnOnce(IncomingContext) -> futures_util_boxed::PolicyFuture,
+    connection: &str,
+) -> Result<(TaskOutcome, Vec<String>)> {
     // 读 manifest（限定大小，防畸形包）
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf)
@@ -249,7 +263,7 @@ pub async fn run_recv(
         MAX_SINGLE_FILE_BYTES,
     ) {
         send_msg(
-            &mut send,
+            &mut *send,
             &ProtocolMessage::Ack {
                 accept: false,
                 reason: Some(e.to_string()),
@@ -303,7 +317,7 @@ pub async fn run_recv(
         .sum();
     if let Err(e) = crate::transfer::check_disk_space(base_dir, need) {
         send_msg(
-            &mut send,
+            &mut *send,
             &ProtocolMessage::Ack {
                 accept: false,
                 reason: Some(e.to_string()),
@@ -328,7 +342,7 @@ pub async fn run_recv(
         AcceptPolicy::RenameNew => Some(true),
         AcceptPolicy::Reject => {
             send_msg(
-                &mut send,
+                send,
                 &ProtocolMessage::Ack {
                     accept: false,
                     reason: Some("接收方拒绝了本次传输".into()),
@@ -345,7 +359,7 @@ pub async fn run_recv(
         }
     };
     send_msg(
-        &mut send,
+        &mut *send,
         &ProtocolMessage::Ack {
             accept: true,
             reason: None,
@@ -354,21 +368,18 @@ pub async fn run_recv(
     )
     .await?;
 
-    // 记录实际连接路径（在传输开始时采样）
-    let connection = connection_kind(conn);
-
     // 逐文件接收：以 FileDone 为分界（续传文件 append；RenameNew 时冲突文件换名）
     let mut received = Vec::with_capacity(files.len());
     for f in &files {
         let skip = resume_map.get(&f.name).copied().unwrap_or(0);
         // 续传中的文件不重命名（.part 与原任务绑定）；仅对"全新且有冲突"的文件重命名
         let rename = policy.filter(|_| skip == 0);
-        match recv_one_file(&mut recv, f, base_dir, skip, rename).await {
+        match recv_one_file(recv, f, base_dir, skip, rename).await {
             Ok(path) => received.push(path.display().to_string()),
             Err(e) => {
                 // 失败也必须回执 TaskResult（verified=false），不得悬挂
                 let _ = send_msg(
-                    &mut send,
+                    &mut *send,
                     &ProtocolMessage::TaskResult {
                         verified: false,
                         reason: Some(e.to_string()),
@@ -382,7 +393,7 @@ pub async fn run_recv(
 
     // 全部完成：verified=true
     send_msg(
-        &mut send,
+        &mut *send,
         &ProtocolMessage::TaskResult {
             verified: true,
             reason: None,
@@ -396,7 +407,8 @@ pub async fn run_recv(
             task_id: manifest.task_id.clone(),
             verified: true,
             reason: None,
-            connection,
+            connection: connection.to_string(),
+            files: manifest.files.clone(),
         },
         received,
     ))
@@ -531,6 +543,23 @@ async fn send_msg(send: &mut iroh::endpoint::SendStream, msg: &ProtocolMessage) 
 
 /// 读取协议消息。
 async fn read_msg(recv: &mut iroh::endpoint::RecvStream) -> Result<ProtocolMessage> {
+    let buf = read_frame(recv).await?;
+    protocol::decode(&buf)
+}
+
+/// 通用帧写出：4 字节大端长度 + 帧体（浏览器会话握手等复用）。
+pub async fn write_frame(send: &mut iroh::endpoint::SendStream, body: &[u8]) -> Result<()> {
+    send.write_all(&(body.len() as u32).to_be_bytes())
+        .await
+        .map_err(|e| TransoraError::Connection(format!("发送消息失败: {e}")))?;
+    send.write_all(body)
+        .await
+        .map_err(|e| TransoraError::Connection(format!("发送消息失败: {e}")))?;
+    Ok(())
+}
+
+/// 通用帧读取（上限 `MAX_MANIFEST_BYTES`）。
+pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf)
         .await
@@ -543,7 +572,7 @@ async fn read_msg(recv: &mut iroh::endpoint::RecvStream) -> Result<ProtocolMessa
     recv.read_exact(&mut buf)
         .await
         .map_err(|e| TransoraError::Connection(format!("读取消息失败: {e}")))?;
-    protocol::decode(&buf)
+    Ok(buf)
 }
 
 impl ProtocolMessage {

@@ -123,3 +123,36 @@ MAGIC(8B "TRSORA01") | payload_len(u32 BE) | payload_json | signature(64B Ed2551
 
 - `PROTOCOL_VERSION` 不匹配即拒绝（v1 无向后兼容期）。
 - 未来新增字段一律 `#[serde(default)]` 保持 v1 内兼容；语义变更递增版本并保留旧 ALPN 支持至下个大版本。
+## 10. 浏览器临时会话（V1.1，ALPN `transora/browser-session/1`）
+
+浏览器无法 UDP 直连，全部流量经 Relay（WebSocket）转发（仍是端到端加密 QUIC/TLS）。
+
+### 邀请
+
+桌面端生成一次性邀请（32 字节随机 token，60 分钟有效、只能用一次）。
+邀请链接携带：`?t=<token>&d=<桌面端 EndpointId>&r=<relay url>`。
+
+### 握手（连接的第一个 bi 流）
+
+浏览器 → 桌面端：
+```json
+{"token": "<hex64>", "browser": "<UA 摘要>"}
+```
+桌面端 → 浏览器：
+```json
+{"ok": true, "reason": null, "desktop_name": "<名称>", "session_id": "<id>"}
+```
+- token 无效/过期/已使用 → `ok=false` + 原因，连接随后关闭。
+- 握手成功后会话有效期 60 分钟，桌面端可随时撤销（撤销即关闭连接）。
+
+### 传输
+
+之后浏览器每个 bi 流 = 一次传输任务，消息与桌面端传输协议完全一致（§3），
+dir=浏览器→桌面（上传）。桌面端对每次传输都弹出接收确认（浏览器同样不静默接收）。
+浏览器→桌面方向的历史记录 connection_type 记为 `relay`。
+
+### 能力与限制（02 需求 V1.1）
+
+- 浏览器关闭标签页即断开会话，未完成传输在桌面端保留 `.part`（重试可续传）；
+- 大文件分块与内存上限由 Web 客户端侧处理（wasm 客户端目前整文件发送，分块为后续优化）；
+- SHA-256 由浏览器 WebCrypto 计算后传入。

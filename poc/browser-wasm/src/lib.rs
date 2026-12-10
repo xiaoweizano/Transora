@@ -17,6 +17,7 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey};
 
 const TRANSFER_ALPN: &[u8] = b"transora/transfer/1";
+const BROWSER_SESSION_ALPN: &[u8] = b"transora/browser-session/1";
 
 #[wasm_bindgen(start)]
 pub fn start() {
@@ -87,5 +88,160 @@ impl BrowserEndpoint {
             .relay_urls()
             .map(|u| u.to_string())
             .collect()
+    }
+}
+// ── V1.1：浏览器临时会话（一次性邀请 → 上传） ──
+
+/// 加入结果（握手成功后返回）。
+#[wasm_bindgen]
+pub struct BrowserSession {
+    endpoint: Endpoint,
+    conn: iroh::endpoint::Connection,
+    session_id: String,
+    desktop_name: String,
+}
+
+fn js_err(msg: String) -> JsError {
+    JsError::new(&msg)
+}
+
+/// 写帧：4 字节大端长度 + body（与桌面端 protocol::encode 一致）。
+async fn write_frame(
+    send: &mut iroh::endpoint::SendStream,
+    body: &[u8],
+) -> Result<(), JsError> {
+    send.write_all(&(body.len() as u32).to_be_bytes())
+        .await
+        .map_err(|e| js_err(format!("发送帧失败: {e}")))?;
+    send.write_all(body)
+        .await
+        .map_err(|e| js_err(format!("发送帧失败: {e}")))?;
+    Ok(())
+}
+
+/// 读帧（上限 1 MiB）。
+async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Vec<u8>, JsError> {
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len)
+        .await
+        .map_err(|e| js_err(format!("读取帧失败: {e}")))?;
+    let n = u32::from_be_bytes(len) as usize;
+    if n > 1 << 20 {
+        return Err(js_err("帧超长".into()));
+    }
+    let mut buf = vec![0u8; n];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| js_err(format!("读取帧失败: {e}")))?;
+    Ok(buf)
+}
+
+#[wasm_bindgen]
+impl BrowserSession {
+    /// 经邀请加入桌面端：通过 Relay（浏览器无 UDP 直连）。
+    /// 参数：桌面端 EndpointId、Relay URL、邀请 token。
+    pub async fn join(
+        identity: &BrowserIdentity,
+        desktop_id: &str,
+        relay_url: &str,
+        token: &str,
+    ) -> Result<BrowserSession, JsError> {
+        let relay: RelayUrl = relay_url
+            .parse()
+            .map_err(|e| js_err(format!("Relay 地址非法: {e}")))?;
+        let desktop_id: iroh::EndpointId = desktop_id
+            .parse()
+            .map_err(|e| js_err(format!("桌面端 ID 非法: {e}")))?;
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(identity.secret.clone())
+            .alpns(vec![BROWSER_SESSION_ALPN.to_vec()])
+            .relay_mode(RelayMode::Custom(RelayMap::from(relay.clone())))
+            .bind()
+            .await
+            .map_err(|e| js_err(format!("Endpoint 创建失败: {e}")))?;
+        let addr = iroh::EndpointAddr::from_parts(
+            desktop_id,
+            vec![iroh::TransportAddr::Relay(relay)],
+        );
+        let conn = endpoint
+            .connect(addr, BROWSER_SESSION_ALPN)
+            .await
+            .map_err(|e| js_err(format!("连接失败: {e}")))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| js_err(format!("打开流失败: {e}")))?;
+        // 握手：BrowserHello → SessionAck
+        let browser = web_sys::window()
+            .map(|w| w.navigator().user_agent().unwrap_or_default())
+            .unwrap_or_else(|| "browser".into());
+        let hello = serde_json::json!({ "token": token, "browser": browser });
+        write_frame(&mut send, &serde_json::to_vec(&hello).unwrap()).await?;
+        let ack_body = read_frame(&mut recv).await?;
+        let ack: serde_json::Value = serde_json::from_slice(&ack_body)
+            .map_err(|e| js_err(format!("应答解析失败: {e}")))?;
+        if !ack["ok"].as_bool().unwrap_or(false) {
+            let reason = ack["reason"].as_str().unwrap_or("邀请无效");
+            return Err(js_err(reason.to_string()));
+        }
+        let _ = send.finish();
+        Ok(BrowserSession {
+            endpoint,
+            conn,
+            session_id: ack["session_id"].as_str().unwrap_or_default().to_string(),
+            desktop_name: ack["desktop_name"].as_str().unwrap_or_default().to_string(),
+        })
+    }
+
+    pub fn session_id(&self) -> String {
+        self.session_id.clone()
+    }
+
+    pub fn desktop_name(&self) -> String {
+        self.desktop_name.clone()
+    }
+
+    /// 上传一个文件（sha256_hex 由 JS 用 WebCrypto 计算后传入）。
+    pub async fn upload(
+        &self,
+        name: &str,
+        sha256_hex: &str,
+        data: &[u8],
+    ) -> Result<bool, JsError> {
+        let (mut send, mut recv) = self
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| js_err(format!("打开流失败: {e}")))?;
+        let task_id = format!("b-{}", js_sys::Date::now() as u64);
+        let manifest = serde_json::json!({
+            "t": "Manifest",
+            "v": {
+                "protocol_version": 1,
+                "task_id": task_id,
+                "files": [{ "name": name, "size": data.len() as u64, "sha256": sha256_hex }],
+            }
+        });
+        write_frame(&mut send, &serde_json::to_vec(&manifest).unwrap()).await?;
+        let ack_body = read_frame(&mut recv).await?;
+        let ack: serde_json::Value = serde_json::from_slice(&ack_body)
+            .map_err(|e| js_err(format!("应答解析失败: {e}")))?;
+        if !ack["v"]["accept"].as_bool().unwrap_or(false) {
+            return Err(js_err(
+                ack["v"]["reason"].as_str().unwrap_or("接收方拒绝").to_string(),
+            ));
+        }
+        send.write_all(data)
+            .await
+            .map_err(|e| js_err(format!("发送数据失败: {e}")))?;
+        let _ = send.finish();
+        let result_body = read_frame(&mut recv).await?;
+        let result: serde_json::Value = serde_json::from_slice(&result_body)
+            .map_err(|e| js_err(format!("结果解析失败: {e}")))?;
+        Ok(result["v"]["verified"].as_bool().unwrap_or(false))
+    }
+
+    pub fn close(&self) {
+        self.conn.close(0u32.into(), b"browser-left");
     }
 }

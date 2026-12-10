@@ -51,6 +51,12 @@ pub mod app_lib {
         pub discovery_enabled: std::sync::atomic::AtomicBool,
         /// 关闭窗口时驻留托盘（06 规范，默认开启，可配置）
         pub close_to_tray: std::sync::atomic::AtomicBool,
+        /// 浏览器临时会话（V1.1）：一次性邀请/会话/撤销
+        pub browser_sessions: Mutex<connectivity::browser_session::SessionManager>,
+        /// 活跃浏览器会话连接（撤销时主动关闭）
+        pub browser_conns: Mutex<HashMap<String, iroh::endpoint::Connection>>,
+        /// Relay 地址（浏览器邀请链接需要；None = 未配置）
+        pub relay_url: Option<String>,
     }
 
     impl AppState {
@@ -205,6 +211,11 @@ pub mod app_lib {
                     send_paths: Mutex::new(HashMap::new()),
                     discovery_enabled: std::sync::atomic::AtomicBool::new(discovery_enabled),
                     close_to_tray: std::sync::atomic::AtomicBool::new(close_to_tray),
+                    browser_sessions: Mutex::new(
+                        connectivity::browser_session::SessionManager::default(),
+                    ),
+                    browser_conns: Mutex::new(HashMap::new()),
+                    relay_url: relay_url.clone(),
                 });
                 app.manage(state.clone());
                 // 关闭窗口拦截：托盘驻留时仅隐藏（可在设置中关闭该行为）
@@ -258,9 +269,26 @@ pub mod app_lib {
                 get_settings,
                 set_discovery_enabled,
                 set_close_to_tray,
+                create_browser_invite,
+                list_browser_sessions,
+                revoke_browser_session,
             ])
             .run(tauri::generate_context!())
             .expect("Transora 启动失败");
+    }
+
+    /// 最小 URL 编码（query 值用）。
+    fn urlencode(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char)
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
     }
 
     fn hostname_of() -> String {
@@ -396,6 +424,8 @@ pub mod app_lib {
                     handle_pairing_conn(handle2, state2, manager2, conn).await;
                 } else if alpn == transora_core::TRANSFER_ALPN {
                     handle_transfer_conn(handle2, state2, conn).await;
+                } else if alpn == connectivity::browser_session::BROWSER_SESSION_ALPN {
+                    handle_browser_session(handle2, state2, conn).await;
                 } else {
                     tracing::debug!(alpn = ?alpn, "未知 ALPN，拒绝");
                 }
@@ -434,6 +464,140 @@ pub mod app_lib {
                     "display_name": req.display_name,
                 }),
             );
+        }
+    }
+
+    /// 浏览器临时会话（accept 侧，V1.1）：
+    /// 一次性邀请验证 → 会话内多轮传输（每轮都经 UI 确认，浏览器不静默接收）。
+    async fn handle_browser_session(
+        handle: AppHandle,
+        state: Arc<AppState>,
+        conn: iroh::endpoint::Connection,
+    ) {
+        use transora_core::connectivity::browser_session::SessionEvent;
+        let desktop_name = state.identity.display_name().to_string();
+        let receive_dir = state.receive_dir.lock().unwrap().clone();
+
+        // 每轮传输都走 UI 确认（与桌面设备一致）
+        let handle_for_decide = handle.clone();
+        let state_for_decide = state.clone();
+        let decide = move |ctx: transora_core::connectivity::transfer::IncomingContext| {
+            let handle = handle_for_decide.clone();
+            let state = state_for_decide.clone();
+            Box::pin(async move {
+                let (id, rx) = {
+                    let (tx, rx) = oneshot::channel();
+                    let id = state.next_request_id.fetch_add(1, Ordering::SeqCst);
+                    state.pending_requests.lock().unwrap().insert(id, tx);
+                    (id, rx)
+                };
+                let total: u64 = ctx.manifest.files.iter().map(|f| f.size).sum();
+                let resumed_bytes: u64 = ctx.resume.iter().map(|r| r.offset).sum();
+                let _ = handle.emit(
+                    "incoming-request",
+                    serde_json::json!({
+                        "request_id": id,
+                        "remote_device_id": "browser",
+                        "task_id": ctx.manifest.task_id,
+                        "files": ctx.manifest.files.iter().map(|f| serde_json::json!({
+                            "name": f.name, "size": f.size,
+                        })).collect::<Vec<_>>(),
+                        "total_bytes": total,
+                        "resumed_bytes": resumed_bytes,
+                        "conflicts": ctx.conflicts,
+                    }),
+                );
+                let decision = tokio::time::timeout(REQUEST_TIMEOUT, rx).await;
+                state.pending_requests.lock().unwrap().remove(&id);
+                use transora_core::connectivity::transfer::AcceptPolicy;
+                match decision {
+                    Ok(Ok(1)) => AcceptPolicy::Accept,
+                    Ok(Ok(2)) => AcceptPolicy::RenameNew,
+                    _ => AcceptPolicy::Reject,
+                }
+            })
+                as std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = transora_core::connectivity::transfer::AcceptPolicy,
+                            > + Send,
+                    >,
+                >
+        };
+
+        let state_for_events = state.clone();
+        let handle_for_events = handle.clone();
+        let conn_for_events = conn.clone();
+        let result = connectivity::browser_session::serve_browser_session(
+            &conn,
+            &state.browser_sessions,
+            &desktop_name,
+            &receive_dir,
+            &decide,
+            move |event| match event {
+                SessionEvent::Joined {
+                    session_id,
+                    browser,
+                } => {
+                    state_for_events
+                        .browser_conns
+                        .lock()
+                        .unwrap()
+                        .insert(session_id.clone(), conn_for_events.clone());
+                    let _ = handle_for_events.emit(
+                        "browser-session-joined",
+                        serde_json::json!({ "session_id": session_id, "browser": browser }),
+                    );
+                }
+                SessionEvent::TransferDone { task_id, ok, files } => {
+                    // 接收历史入库（浏览器会话连接类型固定为 relay）
+                    if !task_id.is_empty() {
+                        if let Ok(db) = state_for_events.db() {
+                            let records: Vec<transfers::FileRecord> = files
+                                .iter()
+                                .map(|f| transfers::FileRecord {
+                                    name: f.name.clone(),
+                                    size: f.size,
+                                    sha256: f.sha256.clone(),
+                                    source_path: None,
+                                })
+                                .collect();
+                            let _ = transfers::record_task(
+                                &db,
+                                &task_id,
+                                "recv",
+                                "browser",
+                                "浏览器会话",
+                                &records,
+                            );
+                            let _ = transfers::finish_task(&db, &task_id, ok, None, "relay");
+                        }
+                    }
+                    let _ = handle_for_events.emit(
+                        "transfer-done",
+                        serde_json::json!({
+                            "task_id": task_id,
+                            "direction": "recv",
+                            "ok": ok,
+                        }),
+                    );
+                }
+                SessionEvent::Left { session_id, reason } => {
+                    state_for_events
+                        .browser_conns
+                        .lock()
+                        .unwrap()
+                        .remove(&session_id);
+                    let _ = handle_for_events.emit(
+                        "browser-session-left",
+                        serde_json::json!({ "session_id": session_id, "reason": reason }),
+                    );
+                }
+            },
+        )
+        .await;
+        if let Err(e) = result {
+            tracing::info!(error_kind = %e.kind(), "浏览器会话结束");
         }
     }
 
@@ -983,6 +1147,87 @@ pub mod app_lib {
             .inner()
             .discovery_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 生成浏览器一次性邀请（V1.1）。
+    /// `link_base` 为 Web 客户端地址（如 `http://localhost:1421/?t=` 或 `transora://join`）。
+    #[tauri::command]
+    fn create_browser_invite(
+        state: tauri::State<'_, Arc<AppState>>,
+        link_base: Option<String>,
+    ) -> serde_json::Value {
+        let base = link_base
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "http://localhost:1421/".to_string());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let invite = state
+            .inner()
+            .browser_sessions
+            .lock()
+            .unwrap()
+            .create_invite(now, "invite");
+        // 完整邀请链接：token + 桌面端 ID + Relay 地址（浏览器据此连接）
+        let s = state.inner();
+        let base_trim = base.trim_end_matches(['/', '?']);
+        let link = format!(
+            "{base_trim}?t={}&d={}{}",
+            invite.token,
+            s.identity.device_id(),
+            s.relay_url
+                .as_ref()
+                .map(|r| format!("&r={}", urlencode(r)))
+                .unwrap_or_default(),
+        );
+        serde_json::json!({
+            "token": invite.token,
+            "link": link,
+            "expires_at": invite.expires_at,
+        })
+    }
+
+    /// 活跃浏览器会话列表。
+    #[tauri::command]
+    fn list_browser_sessions(state: tauri::State<'_, Arc<AppState>>) -> Vec<serde_json::Value> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        state
+            .inner()
+            .browser_sessions
+            .lock()
+            .unwrap()
+            .active_sessions(now)
+            .into_iter()
+            .map(|s| {
+                serde_json::json!({
+                    "session_id": s.session_id,
+                    "browser": s.browser,
+                    "created_at": s.created_at,
+                    "expires_at": s.expires_at,
+                })
+            })
+            .collect()
+    }
+
+    /// 撤销浏览器会话（立即关闭其连接）。
+    #[tauri::command]
+    fn revoke_browser_session(
+        state: tauri::State<'_, Arc<AppState>>,
+        session_id: String,
+    ) -> Result<(), String> {
+        let s = state.inner();
+        let existed = s.browser_sessions.lock().unwrap().revoke(&session_id);
+        if !existed {
+            return Err("会话不存在".into());
+        }
+        if let Some(conn) = s.browser_conns.lock().unwrap().remove(&session_id) {
+            conn.close(0u32.into(), b"revoked");
+        }
         Ok(())
     }
 

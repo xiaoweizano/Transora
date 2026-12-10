@@ -80,6 +80,14 @@ const MIGRATIONS: &[Migration] = &[
             ALTER TABLE transfer_files ADD COLUMN source_path TEXT;
         "#,
     },
+    Migration {
+        version: 4,
+        name: "设备别名与收藏（V1.5）",
+        sql: r#"
+            ALTER TABLE devices ADD COLUMN alias TEXT;
+            ALTER TABLE devices ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
+        "#,
+    },
 ];
 
 /// 打开数据库并应用迁移。
@@ -146,6 +154,9 @@ pub mod devices {
         pub platform: Option<String>,
         pub trusted: bool,
         pub last_seen_at: Option<String>,
+        /// 用户别名（优先于 display_name 展示）
+        pub alias: Option<String>,
+        pub favorite: bool,
     }
 
     /// 插入或更新设备（发现时 upsert，不覆盖信任状态）。
@@ -166,6 +177,28 @@ pub mod devices {
         )
         .map_err(crate::error::TransoraError::Db)?;
         Ok(())
+    }
+
+    /// 设置设备别名（None/空 清除）。
+    pub fn set_alias(conn: &Connection, device_id: &str, alias: Option<&str>) -> Result<bool> {
+        let n = conn
+            .execute(
+                "UPDATE devices SET alias = ?2 WHERE device_id = ?1",
+                params![device_id, alias.filter(|a| !a.trim().is_empty())],
+            )
+            .map_err(crate::error::TransoraError::Db)?;
+        Ok(n > 0)
+    }
+
+    /// 设置收藏状态。
+    pub fn set_favorite(conn: &Connection, device_id: &str, favorite: bool) -> Result<bool> {
+        let n = conn
+            .execute(
+                "UPDATE devices SET favorite = ?2 WHERE device_id = ?1",
+                params![device_id, favorite as i64],
+            )
+            .map_err(crate::error::TransoraError::Db)?;
+        Ok(n > 0)
     }
 
     /// 设置信任状态（配对成功 / 撤销）。
@@ -194,8 +227,9 @@ pub mod devices {
     pub fn list(conn: &Connection) -> Result<Vec<Device>> {
         let mut stmt = conn
             .prepare(
-                "SELECT device_id, display_name, platform, trusted, last_seen_at
-                 FROM devices ORDER BY last_seen_at DESC",
+                "SELECT device_id, display_name, platform, trusted, last_seen_at,
+                        alias, favorite
+                 FROM devices ORDER BY favorite DESC, last_seen_at DESC",
             )
             .map_err(crate::error::TransoraError::Db)?;
         let rows = stmt
@@ -206,6 +240,8 @@ pub mod devices {
                     platform: r.get(2)?,
                     trusted: r.get::<_, i64>(3)? != 0,
                     last_seen_at: r.get(4)?,
+                    alias: r.get(5)?,
+                    favorite: r.get::<_, i64>(6)? != 0,
                 })
             })
             .map_err(crate::error::TransoraError::Db)?;
@@ -357,6 +393,14 @@ pub mod transfers {
         Ok(out)
     }
 
+    /// 清空全部传输历史（transfer_files 级联删除）。
+    pub fn clear_all(conn: &Connection) -> Result<usize> {
+        let n = conn
+            .execute("DELETE FROM transfers", [])
+            .map_err(TransoraError::Db)?;
+        Ok(n)
+    }
+
     /// 取发送任务记录的源路径（跨会话重试用；去重保序）。
     pub fn retry_paths(conn: &Connection, task_id: &str) -> Result<Vec<String>> {
         let mut stmt = conn
@@ -486,6 +530,20 @@ mod tests {
         assert!(devices::remove(&conn, "dev-a").unwrap());
         assert!(!devices::remove(&conn, "dev-a").unwrap());
         assert_eq!(devices::list(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn device_alias_and_favorite() {
+        let conn = open_in_memory_fresh();
+        devices::upsert(&conn, "dev-x", "原始名", "windows").unwrap();
+        assert!(devices::set_alias(&conn, "dev-x", Some("我的笔记本")).unwrap());
+        assert!(devices::set_favorite(&conn, "dev-x", true).unwrap());
+        let list = devices::list(&conn).unwrap();
+        assert_eq!(list[0].alias.as_deref(), Some("我的笔记本"));
+        assert!(list[0].favorite);
+        // 清空别名
+        assert!(devices::set_alias(&conn, "dev-x", None).unwrap());
+        assert!(devices::list(&conn).unwrap()[0].alias.is_none());
     }
 
     #[test]

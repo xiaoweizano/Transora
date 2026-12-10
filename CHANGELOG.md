@@ -72,6 +72,13 @@
 - 设备间传输切 v2（Tauri/FFI）；浏览器会话保持 v1
 - 100×1MiB：23.5 → 64.2 MiB/s（+173%）；v2 集成测试 4/4（并发/单文件/续传）
 
+### V1.5 剩余项：设备别名/收藏、历史筛选、CLI、Relay 文档
+- 迁移 v4：devices.alias/favorite；设备星标置顶与别名编辑（UI）
+- 历史筛选（全部/发送/接收）与清空
+- transora-cli（开发者预览）：identity/discover/send/recv，安全 UX 显式确认 +
+  白名单自动接收；同机双进程端到端验证（拒绝/自动接收/校验一致）
+- docs/relay-deployment.md：自托管 Relay 部署/指标/企业注意
+
 ### V2.0 预研：控制面设计稿
 - docs/design/control-plane.md：领域模型/API/策略执行模型/认证/部署/非目标（未实现）
 

@@ -2,7 +2,7 @@
 resolver = "2"
 # transora-ffi 暂为独立 crate（V1.2）：其 uniffi tokio 依赖需在线拉取一次后
 # 方可加入 workspace；CI 的 android-build job 按 manifest-path 独立构建。
-members = ["crates/transora-core", "src-tauri"]
+members = ["crates/transora-core", "crates/transora-cli", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +21,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand = "0.9"
+clap = { version = "4", features = ["derive"] }
 
 [profile.release]
 lto = "thin"

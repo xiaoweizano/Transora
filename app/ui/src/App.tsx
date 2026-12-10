@@ -17,6 +17,8 @@ interface Device {
   platform: string | null;
   trusted: boolean;
   last_seen_at: string | null;
+  alias: string | null;
+  favorite: boolean;
 }
 
 interface IncomingRequest {
@@ -91,6 +93,7 @@ export default function App() {
   const [closeToTray, setCloseToTray] = useState<boolean>(true);
   const [dragging, setDragging] = useState<boolean>(false);
   const [browserInvite, setBrowserInvite] = useState<string>("");
+  const [historyFilter, setHistoryFilter] = useState<"all" | "send" | "recv">("all");
   const [browserSessions, setBrowserSessions] = useState<
     { session_id: string; browser: string; expires_at: number }[]
   >([]);
@@ -173,6 +176,27 @@ export default function App() {
     dragUnlisten.then((un) => unlisteners.current.push(un)).catch(() => {});
     return () => unlisteners.current.forEach((u) => u());
   }, []);
+
+  const displayNameOf = (d: Device) => (d.alias && d.alias.trim() ? d.alias : d.display_name);
+
+  const editAlias = async (d: Device) => {
+    const next = window.prompt("设备别名（留空清除）", d.alias ?? "");
+    if (next === null) return;
+    await invoke("set_device_alias", { deviceId: d.device_id, alias: next });
+    refreshDevices();
+  };
+
+  const toggleFavorite = async (d: Device) => {
+    await invoke("set_device_favorite", { deviceId: d.device_id, favorite: !d.favorite });
+    refreshDevices();
+  };
+
+  const clearHistory = async () => {
+    await invoke("clear_history");
+    refreshHistory();
+    setToast({ ok: true, text: "历史已清空" });
+    setTimeout(() => setToast(null), 4000);
+  };
 
   const startPairing = async () => {
     const r = await invoke<{ code: string }>("start_pairing");
@@ -357,18 +381,32 @@ export default function App() {
           <ul className="device-list">
             {devices.map((d) => (
               <li key={d.device_id}>
-                <label>
-                  <input
-                    type="radio"
-                    name="target"
-                    checked={selectedTarget === d.device_id}
-                    onChange={() => setSelectedTarget(d.device_id)}
-                  />
-                  <span className="device-name">{d.display_name}</span>
-                  <span className="muted">
-                    {d.platform} · {d.trusted ? "已配对" : "未配对"}
+                <div className="device-row">
+                  <label>
+                    <input
+                      type="radio"
+                      name="target"
+                      checked={selectedTarget === d.device_id}
+                      onChange={() => setSelectedTarget(d.device_id)}
+                    />
+                    <span className="device-name">{displayNameOf(d)}</span>
+                    <span className="muted">
+                      {d.platform} · {d.trusted ? "已配对" : "未配对"}
+                    </span>
+                  </label>
+                  <span className="device-actions">
+                    <button
+                      className="btn-small"
+                      title={d.favorite ? "取消收藏" : "收藏（置顶）"}
+                      onClick={() => toggleFavorite(d)}
+                    >
+                      {d.favorite ? "★" : "☆"}
+                    </button>
+                    <button className="btn-small" title="设置别名" onClick={() => editAlias(d)}>
+                      别名
+                    </button>
                   </span>
-                </label>
+                </div>
               </li>
             ))}
             {devices.length === 0 && (
@@ -417,9 +455,26 @@ export default function App() {
 
         {/* 历史 */}
         <section className="card">
-          <h3>最近传输</h3>
+          <div className="card-head">
+            <h3>最近传输</h3>
+            <span className="history-tools">
+              <select
+                value={historyFilter}
+                onChange={(e) => setHistoryFilter(e.target.value as "all" | "send" | "recv")}
+              >
+                <option value="all">全部</option>
+                <option value="send">仅发送</option>
+                <option value="recv">仅接收</option>
+              </select>
+              <button className="btn-small" onClick={clearHistory}>
+                清空历史
+              </button>
+            </span>
+          </div>
           <ul className="history">
-            {history.map((h) => (
+            {history
+              .filter((h) => historyFilter === "all" || h.direction === historyFilter)
+              .map((h) => (
               <li key={h.task_id}>
                 <span className={h.direction === "send" ? "dir-send" : "dir-recv"}>
                   {h.direction === "send" ? "↑ 发送" : "↓ 接收"}
@@ -455,7 +510,7 @@ export default function App() {
                   </button>
                 )}
               </li>
-            ))}
+              ))}
             {history.length === 0 && <li className="muted">暂无传输记录</li>}
           </ul>
         </section>

@@ -269,6 +269,9 @@ pub mod app_lib {
                 get_settings,
                 set_discovery_enabled,
                 set_close_to_tray,
+                set_device_alias,
+                set_device_favorite,
+                clear_history,
                 create_browser_invite,
                 list_browser_sessions,
                 revoke_browser_session,
@@ -968,6 +971,8 @@ pub mod app_lib {
                             "platform": d.platform,
                             "trusted": d.trusted,
                             "last_seen_at": d.last_seen_at,
+                            "alias": d.alias,
+                            "favorite": d.favorite,
                         })
                     })
                     .collect()
@@ -1389,6 +1394,35 @@ pub mod app_lib {
             .discovery_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+
+    /// 设置设备别名（None/空串清除）。
+    #[tauri::command]
+    fn set_device_alias(
+        state: tauri::State<'_, Arc<AppState>>,
+        device_id: String,
+        alias: Option<String>,
+    ) -> Result<bool, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        devices::set_alias(&db, &device_id, alias.as_deref()).map_err(|e| e.to_string())
+    }
+
+    /// 收藏/取消收藏设备。
+    #[tauri::command]
+    fn set_device_favorite(
+        state: tauri::State<'_, Arc<AppState>>,
+        device_id: String,
+        favorite: bool,
+    ) -> Result<bool, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        devices::set_favorite(&db, &device_id, favorite).map_err(|e| e.to_string())
+    }
+
+    /// 清空全部传输历史。
+    #[tauri::command]
+    fn clear_history(state: tauri::State<'_, Arc<AppState>>) -> Result<usize, String> {
+        let db = state.inner().db().map_err(|e| e.to_string())?;
+        transfers::clear_all(&db).map_err(|e| e.to_string())
     }
 
     /// 生成浏览器一次性邀请（V1.1）。

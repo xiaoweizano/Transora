@@ -170,7 +170,8 @@ pub struct TransferManifest {
 pub fn expand_send_paths(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
     let mut out: Vec<(PathBuf, String)> = Vec::new();
     for p in paths {
-        let meta = std::fs::metadata(p)?;
+        // 顶层链接一律拒绝（symlink_metadata 不跟随链接）
+        let meta = std::fs::symlink_metadata(p)?;
         if meta.is_file() {
             let name = p
                 .file_name()

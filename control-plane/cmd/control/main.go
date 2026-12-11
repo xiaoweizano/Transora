@@ -8,6 +8,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -21,10 +22,10 @@ import (
 // ── 数据模型 ──
 
 type Org struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	AdminToken  string `json:"-"` // 管理员令牌（不序列化到导出）
-	CreatedAt   string `json:"created_at"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	AdminToken string `json:"-"` // 管理员令牌（不序列化到导出）
+	CreatedAt  string `json:"created_at"`
 }
 
 type Device struct {
@@ -53,9 +54,9 @@ type Policy struct {
 type DB struct {
 	mu       sync.Mutex
 	path     string
-	Orgs     map[string]*Org      `json:"orgs"`
-	Devices  map[string]*Device   `json:"devices"`
-	Policies map[string]*Policy   `json:"policies"` // org_id → policy
+	Orgs     map[string]*Org    `json:"orgs"`
+	Devices  map[string]*Device `json:"devices"`
+	Policies map[string]*Policy `json:"policies"` // org_id → policy
 }
 
 func loadDB(path string) (*DB, error) {
@@ -81,7 +82,7 @@ func now() string { return time.Now().UTC().Format(time.RFC3339) }
 func randToken() string {
 	// PoC：时间 + 随机数即可（正式实现用 crypto/rand 32B）
 	b := make([]byte, 16)
-	_, _ = cryptRand.Read(b)
+	_, _ = rand.Read(b)
 	return fmt.Sprintf("%x", b)
 }
 
@@ -104,7 +105,9 @@ func (s *server) err(w http.ResponseWriter, code int, msg string) {
 // 创建组织（返回管理员 token）
 // POST /v1/orgs {"name": "..."}
 func (s *server) createOrg(w http.ResponseWriter, r *http.Request) {
-	var body struct{ Name string `json:"name"` }
+	var body struct {
+		Name string `json:"name"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name == "" {
 		s.err(w, http.StatusBadRequest, "name required")
 		return

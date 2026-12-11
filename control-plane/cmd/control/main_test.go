@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -8,11 +9,11 @@ import (
 // 策略合并/默认值测试（pure function 部分；HTTP 层由 go test 与冒烟脚本覆盖）
 func TestDefaultPolicyFields(t *testing.T) {
 	p := Policy{
-		Version: 1,
-		RelayAllowed: true,
-		ExternalDevices: false,
-		MaxFileBytes: 4 << 30,
-		MaxFilesPerTask: 1024,
+		Version:          1,
+		RelayAllowed:     true,
+		ExternalDevices:  false,
+		MaxFileBytes:     4 << 30,
+		MaxFilesPerTask:  1024,
 		AllowedPlatforms: []string{"windows", "macos", "linux", "android"},
 	}
 	if !p.RelayAllowed {

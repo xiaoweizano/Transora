@@ -24,6 +24,9 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: app
     steps:
       - uses: actions/checkout@v4
 
@@ -32,6 +35,8 @@ jobs:
 
       - name: Rust 编译缓存
         uses: swatinem/rust-cache@v2
+        with:
+          workspaces: app
 
       - name: 代码风格检查
         run: cargo fmt --all -- --check
@@ -45,7 +50,6 @@ jobs:
       - name: 许可证与依赖合规（cargo-deny）
         uses: taiki-e/install-action@cargo-deny
       - name: cargo deny check
-        working-directory: app
         run: cargo deny check
 
       - name: 构建（release）
@@ -120,10 +124,10 @@ jobs:
       - name: Rust 编译缓存
         uses: swatinem/rust-cache@v2
       - name: 安装 Android SDK/NDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
       - name: 安装 NDK 与 cargo-ndk
         run: |
-          yes | sdkmanager "ndk;27.0.12077973" > /dev/null
+          sdkmanager "ndk;27.0.12077973"
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> $GITHUB_ENV
           cargo install cargo-ndk --locked
       - name: Rust 交叉编译（arm64-v8a，transora-ffi 独立构建）

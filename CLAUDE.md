@@ -9,8 +9,8 @@
 1. 仓库审查：目录、分支、提交历史、现有技术、构建、测试、CI、许可证。
 2. 输出现状报告：已完成、未完成、风险、与规划冲突的地方。
 3. 建立 ADR 和技术验证计划。
-4. 先执行 `11_TECH_SPIKES.md`，尤其是 iroh/替代网络方案验证。
-5. 在技术决策得到批准/记录后，按 `08_WORK_BREAKDOWN.md` 推进。
+4. 先执行 `docs/planning/11_TECH_SPIKES.md`，尤其是 iroh/替代网络方案验证。
+5. 在技术决策得到批准/记录后，按 `docs/planning/08_WORK_BREAKDOWN.md` 推进。
 6. 每个阶段先写测试和验收标准，再实现。
 7. 每个里程碑更新路线图、变更日志和文档。
 
@@ -56,4 +56,4 @@
 7. 建议中文 commit message
 
 ## 完成定义
-只有当对应 `09_ACCEPTANCE_CRITERIA.md` 全部通过，且安全/兼容性风险已记录，才可标记里程碑完成。
+只有当对应 `docs/planning/09_ACCEPTANCE_CRITERIA.md` 全部通过，且安全/兼容性风险已记录，才可标记里程碑完成。

@@ -8,8 +8,9 @@ macOS/Linux、浏览器、Android 的构建验证在 CI，实机验收待设备�
 ## 仓库结构
 
 ```
-├── 01_~11_*.md, CLAUDE.md   # 产品与工程规划（事实来源）
-├── CHANGELOG.md             # 里程碑变更日志（最终状态入口）
+├── CLAUDE.md, CHANGELOG.md  # Claude Code 执行总指引 / 里程碑变更日志
+├── docs/
+│   ├── planning/            # 产品与工程规划文档 01~11（事实来源）
 ├── docs/
 │   ├── adr/                 # ADR-0001~0005（基线/网络栈/身份/Tauri/签名更新）
 │   ├── reports/             # 仓库审查、Spike A/B/C/D/E/F、Phase 2、V1.0 验收自查
@@ -78,15 +79,15 @@ cd control-plane && go test ./...        # 控制面 PoC（CI 验证）
 
 ## 规划文档导航
 
-1. `01_PRODUCT_OVERVIEW.md` 产品愿景与范围
-2. `02_REQUIREMENTS.md` 功能与非功能需求
-3. `03_ARCHITECTURE.md` 架构与候选技术
-4. `04_NETWORKING_AND_PROTOCOL.md` 网络与协议设计
-5. `05_SECURITY_AND_PRIVACY.md` 威胁模型与安全边界
-6. `06_UX_UI_BRAND.md` 交互与品牌
-7. `07_ROADMAP_V1_TO_V2.md` 路线图（含进度状态）
-8. `08_WORK_BREAKDOWN.md` 任务拆分
-9. `09_ACCEPTANCE_CRITERIA.md` 验收标准
-10. `10_DEPLOYMENT_AND_OPERATIONS.md` 部署运维
-11. `11_TECH_SPIKES.md` 技术验证
+1. `docs/planning/01_PRODUCT_OVERVIEW.md` 产品愿景与范围
+2. `docs/planning/02_REQUIREMENTS.md` 功能与非功能需求
+3. `docs/planning/03_ARCHITECTURE.md` 架构与候选技术
+4. `docs/planning/04_NETWORKING_AND_PROTOCOL.md` 网络与协议设计
+5. `docs/planning/05_SECURITY_AND_PRIVACY.md` 威胁模型与安全边界
+6. `docs/planning/06_UX_UI_BRAND.md` 交互与品牌
+7. `docs/planning/07_ROADMAP_V1_TO_V2.md` 路线图（含进度状态）
+8. `docs/planning/08_WORK_BREAKDOWN.md` 任务拆分
+9. `docs/planning/09_ACCEPTANCE_CRITERIA.md` 验收标准
+10. `docs/planning/10_DEPLOYMENT_AND_OPERATIONS.md` 部署运维
+11. `docs/planning/11_TECH_SPIKES.md` 技术验证
 12. `CLAUDE.md` 执行总指引

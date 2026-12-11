@@ -35,7 +35,6 @@ use transora_core::connectivity::{self, discovery, pairing};
 use transora_core::error::TransoraError;
 use transora_core::identity::DeviceIdentity;
 use transora_core::store::{devices, transfers};
-use transora_core::transfer::TransferManifest;
 
 /// 接收确认超时（与桌面端一致：60 秒无响应默认拒绝）。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -193,12 +192,10 @@ impl TransoraCore {
     /// 启动网络层（Endpoint + 发现 + 接受循环）。`relay_url` 为 None 时仅局域网。
     pub async fn start(&self, relay_url: Option<String>) -> Result<(), FfiError> {
         let inner = self.inner.clone();
-        let manager = connectivity::ConnectionManager::new(
-            inner.identity.clone(),
-            relay_url.as_deref(),
-        )
-        .await
-        .map_err(FfiError::from)?;
+        let manager =
+            connectivity::ConnectionManager::new(inner.identity.clone(), relay_url.as_deref())
+                .await
+                .map_err(FfiError::from)?;
         let manager = Arc::new(manager);
         if inner.manager.set(manager.clone()).is_err() {
             return Err(FfiError::InvalidArgument {
@@ -254,29 +251,15 @@ impl TransoraCore {
 
     /// 生成配对码（展示给用户）。
     pub fn start_pairing(&self) -> String {
-        self.inner
-            .pairing
-            .lock()
-            .unwrap()
-            .start()
-            .as_str()
+        self.inner.pairing.lock().unwrap().start().as_str()
     }
 
     /// 作为请求方配对（连接对端并提交码）。成功时双方互信。
-    pub async fn pair_with(
-        &self,
-        device_id: String,
-        code: String,
-    ) -> Result<bool, FfiError> {
+    pub async fn pair_with(&self, device_id: String, code: String) -> Result<bool, FfiError> {
         let inner = self.inner.clone();
-        let manager = inner
-            .manager
-            .get()
-            .cloned()
-            .ok_or(FfiError::NotStarted)?;
-        let remote: iroh::EndpointId = device_id
-            .parse()
-            .map_err(|_| FfiError::InvalidArgument {
+        let manager = inner.manager.get().cloned().ok_or(FfiError::NotStarted)?;
+        let remote: iroh::EndpointId =
+            device_id.parse().map_err(|_| FfiError::InvalidArgument {
                 reason: format!("设备 ID 非法: {device_id}"),
             })?;
         let mut addrs = Vec::new();
@@ -291,12 +274,9 @@ impl TransoraCore {
             .map_err(|e| FfiError::Connection {
                 reason: format!("连接失败: {e}"),
             })?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| FfiError::Connection {
-                reason: format!("打开流失败: {e}"),
-            })?;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| FfiError::Connection {
+            reason: format!("打开流失败: {e}"),
+        })?;
         let req = pairing::PairRequest {
             code,
             display_name: inner.identity.display_name().to_string(),
@@ -335,14 +315,9 @@ impl TransoraCore {
         paths: Vec<String>,
     ) -> Result<FfiTaskOutcome, FfiError> {
         let inner = self.inner.clone();
-        let manager = inner
-            .manager
-            .get()
-            .cloned()
-            .ok_or(FfiError::NotStarted)?;
-        let remote: iroh::EndpointId = device_id
-            .parse()
-            .map_err(|_| FfiError::InvalidArgument {
+        let manager = inner.manager.get().cloned().ok_or(FfiError::NotStarted)?;
+        let remote: iroh::EndpointId =
+            device_id.parse().map_err(|_| FfiError::InvalidArgument {
                 reason: format!("设备 ID 非法: {device_id}"),
             })?;
         let mut addrs = Vec::new();
@@ -358,8 +333,7 @@ impl TransoraCore {
                 .unwrap_or(0)
         );
         let input: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-        let files = transora_core::transfer::expand_send_paths(&input)
-            .map_err(FfiError::from)?;
+        let files = transora_core::transfer::expand_send_paths(&input).map_err(FfiError::from)?;
         {
             let db = inner.db().map_err(FfiError::from)?;
             let records: Vec<transfers::FileRecord> = files
@@ -374,8 +348,7 @@ impl TransoraCore {
                     }
                 })
                 .collect();
-            let _ =
-                transfers::record_task(&db, &task_id, "send", &device_id, "远端设备", &records);
+            let _ = transfers::record_task(&db, &task_id, "send", &device_id, "远端设备", &records);
         }
         let conn = manager
             .endpoint()
@@ -436,8 +409,7 @@ impl TransoraCore {
                 let db = inner.db().ok();
                 if let Some(db) = db {
                     let kind = connectivity::transfer::connection_kind(&conn);
-                    let _ =
-                        transfers::finish_task(&db, &task_id, false, Some(&e), &kind);
+                    let _ = transfers::finish_task(&db, &task_id, false, Some(&e), &kind);
                 }
                 inner.emit(
                     "transfer-done",
@@ -454,13 +426,7 @@ impl TransoraCore {
 
     /// 用户对接收请求的响应（decision：0=拒绝 1=覆盖接受 2=重命名接受）。
     pub fn respond_incoming(&self, request_id: u32, decision: u8) -> bool {
-        if let Some(tx) = self
-            .inner
-            .pending
-            .lock()
-            .unwrap()
-            .remove(&request_id)
-        {
+        if let Some(tx) = self.inner.pending.lock().unwrap().remove(&request_id) {
             tx.send(decision).is_ok()
         } else {
             false
@@ -489,7 +455,14 @@ impl TransoraCore {
                 }
             }
         }
-        s.send_paths.lock().unwrap().get(&task_id).cloned().unwrap_or_default()
+        let paths = s
+            .send_paths
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .cloned()
+            .unwrap_or_default();
+        paths
     }
 
     /// 取出并清空事件队列（JSON 字符串数组）。
@@ -540,11 +513,9 @@ async fn discovery_loop(inner: Arc<Inner>, quic_port: u16) {
         return;
     };
     loop {
-        if let Ok(packet) = discovery::build_announce(
-            &inner.identity,
-            pairing::current_platform(),
-            quic_port,
-        ) {
+        if let Ok(packet) =
+            discovery::build_announce(&inner.identity, pairing::current_platform(), quic_port)
+        {
             let _ = discovery::send_broadcast(&bsock, &packet);
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -684,13 +655,14 @@ async fn handle_transfer(inner: Arc<Inner>, conn: iroh::endpoint::Connection, v2
                 Ok(Ok(2)) => AcceptPolicy::RenameNew,
                 _ => AcceptPolicy::Reject,
             }
-        }) as std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = transora_core::connectivity::transfer::AcceptPolicy,
-                    > + Send,
-            >,
-        >
+        })
+            as std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = transora_core::connectivity::transfer::AcceptPolicy,
+                        > + Send,
+                >,
+            >
     };
     let inner_done = inner.clone();
     let result = if v2 {
@@ -720,13 +692,8 @@ async fn handle_transfer(inner: Arc<Inner>, conn: iroh::endpoint::Connection, v2
                     "远端设备",
                     &records,
                 );
-                let _ = transfers::finish_task(
-                    &db,
-                    &outcome.task_id,
-                    true,
-                    None,
-                    &outcome.connection,
-                );
+                let _ =
+                    transfers::finish_task(&db, &outcome.task_id, true, None, &outcome.connection);
             }
             inner_done.emit(
                 "transfer-done",
@@ -752,26 +719,27 @@ async fn handle_transfer(inner: Arc<Inner>, conn: iroh::endpoint::Connection, v2
 
 // ── 帧编解码（与桌面/浏览器协议一致） ──
 
-async fn write_frame(
-    send: &mut iroh::endpoint::SendStream,
-    body: &[u8],
-) -> Result<(), FfiError> {
+async fn write_frame(send: &mut iroh::endpoint::SendStream, body: &[u8]) -> Result<(), FfiError> {
     send.write_all(&(body.len() as u32).to_be_bytes())
         .await
         .map_err(|e| FfiError::Connection {
             reason: format!("发送失败: {e}"),
         })?;
-    send.write_all(body).await.map_err(|e| FfiError::Connection {
-        reason: format!("发送失败: {e}"),
-    })?;
+    send.write_all(body)
+        .await
+        .map_err(|e| FfiError::Connection {
+            reason: format!("发送失败: {e}"),
+        })?;
     Ok(())
 }
 
 async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Vec<u8>, FfiError> {
     let mut len = [0u8; 4];
-    recv.read_exact(&mut len).await.map_err(|e| FfiError::Connection {
-        reason: format!("读取失败: {e}"),
-    })?;
+    recv.read_exact(&mut len)
+        .await
+        .map_err(|e| FfiError::Connection {
+            reason: format!("读取失败: {e}"),
+        })?;
     let n = u32::from_be_bytes(len) as usize;
     if n > 1 << 20 {
         return Err(FfiError::Connection {
@@ -779,9 +747,11 @@ async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Vec<u8>, Ff
         });
     }
     let mut buf = vec![0u8; n];
-    recv.read_exact(&mut buf).await.map_err(|e| FfiError::Connection {
-        reason: format!("读取失败: {e}"),
-    })?;
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| FfiError::Connection {
+            reason: format!("读取失败: {e}"),
+        })?;
     Ok(buf)
 }
 

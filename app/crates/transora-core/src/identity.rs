@@ -69,11 +69,20 @@ impl DeviceIdentity {
         let path = dir.join("identity.key");
         let raw = self.secret.to_bytes();
         let (bytes, _protected) = protect_key_bytes(&raw);
+        // Unix：以 0600 创建（先建后 chmod 会有短暂的可读窗口）
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            f.write_all(&bytes)?;
         }
+        #[cfg(not(unix))]
         std::fs::write(&path, bytes)?;
         let meta_path = dir.join("identity.json");
         let meta = serde_json::json!({

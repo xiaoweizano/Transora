@@ -155,7 +155,7 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshDevices() {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.listDevices() }.onSuccess {
-                _ui.value = _ui.value.copy(devices = it)
+                _ui.value = _ui.value.copy(devices = it.orEmpty())
             }
         }
     }
@@ -164,7 +164,7 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.listTransfers(20u) }.onSuccess { list ->
                 _ui.value = _ui.value.copy(
-                    history = list.mapNotNull { runCatching { JSONObject(it) }.getOrNull() }
+                    history = list.orEmpty().mapNotNull { runCatching { JSONObject(it) }.getOrNull() }
                 )
             }
         }

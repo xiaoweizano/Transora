@@ -409,6 +409,69 @@ func (s *server) listAudit(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, out)
 }
 
+// 更新组织策略（管理员；全量替换，字段校验后 version+1）。
+// PUT /v1/orgs/{id}/policy  Authorization: Bearer <admin_token>
+func (s *server) updatePolicy(w http.ResponseWriter, r *http.Request) {
+	orgID := r.PathValue("id")
+	var p Policy
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		s.err(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	if msg := validatePolicy(&p); msg != "" {
+		s.err(w, http.StatusBadRequest, msg)
+		return
+	}
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	org, ok := s.db.Orgs[orgID]
+	if !ok {
+		s.err(w, http.StatusNotFound, "org not found")
+		return
+	}
+	if r.Header.Get("Authorization") != "Bearer "+org.AdminToken {
+		s.err(w, http.StatusForbidden, "admin token invalid")
+		return
+	}
+	prev := s.db.Policies[orgID]
+	if prev != nil {
+		p.Version = prev.Version + 1
+	} else {
+		p.Version = 1
+	}
+	p.OrgID = orgID
+	s.db.Policies[orgID] = &p
+	// 管理操作审计（不含凭证/文件数据）
+	s.db.Audit = append(s.db.Audit, &AuditEvent{
+		ID: randToken()[:12], OrgID: orgID, ActorDevice: "admin",
+		PeerDevice: orgID, Direction: "recv", Result: "ok", Connection: "direct",
+		FileCount: 0, Bytes: 0, OccurredAt: now(), ReceivedAt: now(),
+	})
+	if err := s.db.save(); err != nil {
+		s.err(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, p)
+}
+
+// 策略字段校验（安全默认值与上限）。
+func validatePolicy(p *Policy) string {
+	if len(p.AllowedPlatforms) == 0 {
+		return "allowed_platforms must not be empty"
+	}
+	if p.MaxFileBytes <= 0 {
+		return "max_file_bytes must be positive"
+	}
+	if p.MaxFilesPerTask <= 0 || p.MaxFilesPerTask > 100000 {
+		return "max_files_per_task must be in 1..100000"
+	}
+	if len(p.RelayURLs) > 20 {
+		return "too many relay_urls"
+	}
+	return ""
+}
+
 // 单行字段截断（防超长输入撑大存储）。
 func truncate(s string, n int) string {
 	if len(s) <= n {
@@ -435,6 +498,7 @@ func main() {
 	mux.HandleFunc("POST /v1/devices/{id}/approve", s.deviceAction("approve"))
 	mux.HandleFunc("POST /v1/devices/{id}/revoke", s.deviceAction("revoke"))
 	mux.HandleFunc("GET /v1/policies/effective", s.effectivePolicy)
+	mux.HandleFunc("PUT /v1/orgs/{id}/policy", s.updatePolicy)
 	mux.HandleFunc("POST /v1/audit", s.reportAudit)
 	mux.HandleFunc("GET /v1/orgs/{id}/audit", s.listAudit)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {

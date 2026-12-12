@@ -34,7 +34,9 @@ cargo build --manifest-path crates/transora-ffi/Cargo.toml   # 首次会拉取�
 | `control-plane-poc` | `crypto/rand` 缺导入；测试文件包位置错 | 归位 `cmd/control/` + 补导入 |
 | `cargo-deny` | `Unlicense`/`BSL-1.0` 不在 allow | deny.toml 补两项（均 OSI 认证） |
 
-遗留警告（不阻塞）：actions Node.js 20 弃用提示、`setup-java@v4` 弃用、`control-plane-poc` 无 go.sum 缓存提示。
+遗留警告已清理（2026-12-12，commit b35b835）：actions 升级至 Node 24 版本
+（checkout v7 / setup-go v7 / setup-node v7 / upload-artifact v7 / setup-java v6 / gradle v6），
+控制面 `setup-go cache: false` 关闭无 go.sum 的缓存提示。
 
 CI 产物：`browser-wasm-pkg`（部署到 `app/browser/pkg/`）、`uniffi-kotlin-bindings`、
 `transora-android-apk`。

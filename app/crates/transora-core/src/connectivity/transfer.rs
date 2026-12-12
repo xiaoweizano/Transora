@@ -1103,15 +1103,17 @@ mod inflight_tests {
 
     #[test]
     fn adaptive_window_by_file_size() {
+        // 与实现一致：结果受 CPU 核数封顶（runner 核数不定，期望值按环境计算）
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let cap = (cpus * 2).clamp(MIN_INFLIGHT_FILES, MAX_INFLIGHT_FILES);
         // 小文件（<256 KiB）→ 最大窗口
         let small = vec![mf(64 * 1024); 10];
-        assert_eq!(inflight_window(&small), MAX_INFLIGHT_FILES);
+        assert_eq!(inflight_window(&small), MAX_INFLIGHT_FILES.min(cap));
         // 中等（<4 MiB）→ 4
         let mid = vec![mf(1024 * 1024); 10];
-        assert_eq!(
-            inflight_window(&mid),
-            4.clamp(MIN_INFLIGHT_FILES, MAX_INFLIGHT_FILES)
-        );
+        assert_eq!(inflight_window(&mid), 4.min(cap));
         // 大文件 → 最小窗口（磁盘顺序写瓶颈）
         let big = vec![mf(512 * 1024 * 1024); 2];
         assert_eq!(inflight_window(&big), MIN_INFLIGHT_FILES);

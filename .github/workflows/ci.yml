@@ -164,9 +164,9 @@ jobs:
           java-version: 17
       - name: Gradle 构建 APK
         uses: gradle/actions/setup-gradle@v6
-      - name: assembleDebug
+      - name: assembleDebug + JVM 单测
         working-directory: app/android
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug testDebugUnitTest --no-daemon
       - name: 上传 APK
         uses: actions/upload-artifact@v7
         with:

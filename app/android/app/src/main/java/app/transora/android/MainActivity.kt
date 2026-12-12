@@ -45,19 +45,13 @@ import com.journeyapps.barcodescanner.ScanOptions
 import androidx.lifecycle.viewmodel.compose.viewModel
 
 class MainActivity : ComponentActivity() {
-    /** 当前 ViewModel（深链转发用；Compose 内 viewModel() 首次创建后保存）。 */
-    internal var vmRef: TransoraViewModel? = null
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val deepLink = intent?.data?.toString()
+        // 冷启动深链：ViewModel 可能尚未创建，投递到总线（pending 暂存）
+        intent?.data?.toString()?.let { DeepLinkBus.post(it) }
         setContent {
             MaterialTheme {
                 val vm: TransoraViewModel = viewModel()
-                vmRef = vm
-                androidx.compose.runtime.LaunchedEffect(deepLink) {
-                    deepLink?.let { vm.handleScannedText(it) }
-                }
                 TransoraApp(viewModel = vm)
             }
         }
@@ -65,8 +59,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
-        // 单实例模式：新的深链直接投递给 ViewModel
-        intent.data?.let { vmRef?.handleScannedText(it.toString()) }
+        // 单实例模式：新的深链投递到总线，由 ViewModel 订阅消费
+        intent.data?.let { DeepLinkBus.post(it.toString()) }
     }
 }
 

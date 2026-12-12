@@ -22,6 +22,7 @@ hex = "0.4"
 rusqlite = { version = "0.43", features = ["bundled"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 rand = "0.9"
 clap = { version = "4", features = ["derive"] }
 

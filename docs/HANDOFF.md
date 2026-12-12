@@ -1,8 +1,9 @@
 # 移交清单（外部条件触发的工作）
 
-- 更新日期：2026-12-10
-- 仓库状态：V1.0–V1.5 功能与代码完成；68/68 测试；clippy 零警告；cargo audit 零漏洞
-- 当前阻塞：**验证环境**（代理/CI/设备/证书），非开发工作
+- 更新日期：2026-12-12
+- 仓库状态：V1.0–V1.5 功能与代码完成；78 个测试；clippy 零警告；cargo audit 零漏洞；
+  **GitHub CI 全绿（7/7 job）**
+- 当前阻塞：**实机验收**（第二台设备）与**发布决策**（签名/证书）
 
 ## 1. 网络代理恢复后（1 条命令）
 
@@ -12,23 +13,28 @@
 cd app
 cargo build --manifest-path crates/transora-ffi/Cargo.toml   # 首次会拉取依赖
 # 成功后：
-# 1) 在 app/Cargo.toml 的 members 中加回 "crates/transora-ffi"
+# 1) 去掉 app/Cargo.toml 的 exclude = ["crates/transora-ffi"] 并加回 members
 # 2) crates/transora-ffi/Cargo.toml 的依赖恢复 workspace = true（可选）
 # 3) cargo test --workspace 确认回归
 ```
 
-## 2. GitHub 推送后（CI 首跑清单）
+状态（2026-12-12）：该 crate 在 CI `android-build` job 已验证可编译（NDK 交叉编译 + 绑定生成 + APK）；
+本机仍被 DLP 阻塞（uniffi_bindgen 的 askama 模板读取），合回 workspace 仍需按上述步骤在可用网络环境执行。
 
-推送仓库（含 `.github/workflows/ci.yml`）后确认以下 job 全绿：
+## 2. GitHub 推送后（CI 首跑清单）— ✅ 已完成（2026-12-12，5 轮修复后全绿）
 
-| Job | 预期验证点 | 可能的小修 |
+首跑暴露的问题与修复（已随 commit 664f47d → 4f42f05 落库）：
+
+| Job | 首跑结果 | 修复 |
 |---|---|---|
-| `test`（×3 平台） | macOS/Linux 编译与测试首次验证 | Linux 上 socket2/SO_REUSEADDR 行为、路径测试差异 |
-| `wasm-browser-spike` | iroh wasm 构建 + Web 客户端 pkg 产物 | wasm 端 `SendStream` API 细节（未在本机构建过） |
-| `uniffi-android-spike` | Kotlin 绑定生成 | 绑定生成参数（uniffi.toml 已配） |
-| `android-build` | NDK 交叉编译 + APK | Compose/ZXing 编译问题（未在本机编译过） |
-| `control-plane-poc` | Go vet/test + HTTP 冒烟 | — |
-| `cargo-deny` | 许可证合规 | 如遇未知许可证可加 allow 规则 |
+| `test`（×3 平台） | 工作目录缺 `app/`；Linux 缺 GTK 依赖；`generate_context` 需要前端 dist 与 `icons/icon.png`；Linux 密钥权限顺序 bug；顶层符号链接检查 bug；macOS 并发度测试与核数相关 | `working-directory: app` + 前端构建步骤 + Linux apt 依赖 + 补图标；顺手修复 `identity.rs`（0600 创建）与 `transfer.rs`（`symlink_metadata`）两个真实缺陷 |
+| `wasm-browser-spike` | `web-sys` 缺 `Navigator`/`Window` feature | Cargo.toml 补 feature |
+| `uniffi-android-spike` | ✅ 直接通过 | — |
+| `android-build` | `setup-android@v3` 安装已废弃的 `tools` 包失败；FFI 借用错误；Kotlin 编译错误 ×3 | 升 `@v4`；`lib.rs` 生命周期修复；Kotlin `orEmpty()` ×2、删除失效导入 |
+| `control-plane-poc` | `crypto/rand` 缺导入；测试文件包位置错 | 归位 `cmd/control/` + 补导入 |
+| `cargo-deny` | `Unlicense`/`BSL-1.0` 不在 allow | deny.toml 补两项（均 OSI 认证） |
+
+遗留警告（不阻塞）：actions Node.js 20 弃用提示、`setup-java@v4` 弃用、`control-plane-poc` 无 go.sum 缓存提示。
 
 CI 产物：`browser-wasm-pkg`（部署到 `app/browser/pkg/`）、`uniffi-kotlin-bindings`、
 `transora-android-apk`。

@@ -146,7 +146,6 @@ pub struct BrowserSession {
 struct UploadState {
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
-    task_id: String,
 }
 
 /// 写帧：4 字节大端长度 + body（与桌面端 protocol::encode 一致）。

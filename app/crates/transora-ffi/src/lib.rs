@@ -760,3 +760,93 @@ fn hostname() -> String {
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "Transora 设备".into())
 }
+
+// ── 企业策略（V2.0）：FFI 门面（Android 端消费同一 PolicyManager） ──
+
+/// 企业策略摘要（展示用；完整策略以 JSON 字符串传递，避免绑定层字段漂移）。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPolicyInfo {
+    /// 是否已纳管（收到过企业策略；未纳管时所有强制入口放行）
+    pub managed: bool,
+    /// 最近一次成功拉取的 Unix 秒（0 = 从未拉取）
+    pub last_refresh: u64,
+    /// 策略 JSON（与控制面 `/v1/policies/effective` 同构）
+    pub policy_json: String,
+}
+
+/// 策略管理器（Android 侧经 FFI 使用；缓存位置与桌面端一致）。
+#[derive(uniffi::Object)]
+pub struct FfiPolicyManager {
+    manager: transora_core::policy::PolicyManager,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl FfiPolicyManager {
+    /// 加载数据目录内的策略缓存（无缓存 → 默认策略且未纳管）。
+    #[uniffi::constructor]
+    pub fn new(data_dir: String) -> Result<Arc<Self>, FfiError> {
+        let dir = PathBuf::from(&data_dir);
+        std::fs::create_dir_all(&dir).map_err(|e| FfiError::Identity {
+            reason: format!("无法创建数据目录: {e}"),
+        })?;
+        Ok(Arc::new(FfiPolicyManager {
+            manager: transora_core::policy::PolicyManager::load_or_default(&dir),
+        }))
+    }
+
+    /// 当前策略摘要。
+    pub fn info(&self) -> FfiPolicyInfo {
+        let policy = self.manager.current();
+        FfiPolicyInfo {
+            managed: self.manager.is_managed(),
+            last_refresh: self.manager.last_refresh().unwrap_or(0),
+            policy_json: serde_json::to_string(&policy).unwrap_or_else(|_| "{}".into()),
+        }
+    }
+
+    /// 从控制面拉取策略（失败保留缓存并返回错误——离线可用）。
+    pub async fn refresh(
+        &self,
+        base_url: String,
+        device_token: String,
+    ) -> Result<FfiPolicyInfo, FfiError> {
+        self.manager
+            .refresh(&base_url, &device_token)
+            .await
+            .map_err(FfiError::from)?;
+        Ok(self.info())
+    }
+
+    /// 本地强制校验：返回被拒绝的原因，空字符串表示允许（未纳管时恒为空）。
+    /// kotlin 侧在发送/接收前调用，服务端不可绕过。
+    pub fn check_transfer(&self, file_count: u64, max_file_bytes: u64) -> String {
+        self.manager
+            .enforce_transfer(file_count as usize, max_file_bytes)
+            .err()
+            .map(|e| e.user_message())
+            .unwrap_or_default()
+    }
+
+    /// Relay 地址校验（空字符串 = 未配置）。
+    pub fn check_relay(&self, relay_url: String) -> String {
+        let r = if relay_url.trim().is_empty() {
+            None
+        } else {
+            Some(relay_url.trim())
+        };
+        self.manager
+            .enforce_relay(r)
+            .err()
+            .map(|e| e.user_message())
+            .unwrap_or_default()
+    }
+
+    /// 外部设备校验（is_trusted = 是否已配对）。
+    pub fn check_external_device(&self, is_trusted: bool) -> String {
+        self.manager
+            .enforce_external_device(is_trusted)
+            .err()
+            .map(|e| e.user_message())
+            .unwrap_or_default()
+    }
+}

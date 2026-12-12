@@ -24,11 +24,17 @@ use transora_core::store::transfers;
 use transora_core::TRANSFER_V2_ALPN;
 
 #[derive(Parser)]
-#[command(name = "transora", about = "Transora CLI（开发者预览）")]
+#[command(
+    name = "transora",
+    about = "Transora CLI（开发者预览；V2.0 逐渐转正式版）"
+)]
 struct Cli {
     /// 数据目录（默认 ./transora-data）
     #[arg(long, global = true, default_value = "transora-data")]
     data_dir: PathBuf,
+    /// 机器可读输出（JSON；脚本/集成用）
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -41,6 +47,13 @@ enum Cmd {
     Discover {
         #[arg(long, default_value_t = 10)]
         seconds: u64,
+    },
+    /// 已知设备（本地库；按收藏/最近联系排序）
+    Devices,
+    /// 传输历史（默认最近 20 条）
+    History {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// 发送文件/文件夹到设备（协议 v2）
     Send {
@@ -112,26 +125,97 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.cmd {
         Cmd::Identity => {
-            println!("device_id:   {}", identity.device_id());
-            println!("display:     {}", identity.display_name());
-            println!("fingerprint: {}", identity.fingerprint());
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "device_id": identity.device_id(),
+                        "display_name": identity.display_name(),
+                        "fingerprint": identity.fingerprint(),
+                        "protocol_version": transora_core::PROTOCOL_VERSION,
+                    })
+                );
+            } else {
+                println!("device_id:   {}", identity.device_id());
+                println!("display:     {}", identity.display_name());
+                println!("fingerprint: {}", identity.fingerprint());
+            }
+            Ok(())
+        }
+        Cmd::Devices => {
+            let list = transora_core::store::devices::list(&db)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&list)?);
+            } else if list.is_empty() {
+                println!("暂无已知设备（发现或配对后出现在这里）");
+            } else {
+                println!(
+                    "{:<40} {:<20} {:<8} {:<4} FAV",
+                    "DEVICE_ID", "NAME", "PLATFORM", "TRUST"
+                );
+                for d in list {
+                    println!(
+                        "{:<40} {:<20} {:<8} {:<4} {}",
+                        d.device_id,
+                        d.alias.as_deref().unwrap_or(&d.display_name),
+                        d.platform.as_deref().unwrap_or("-"),
+                        if d.trusted { "yes" } else { "no" },
+                        if d.favorite { "★" } else { "" }
+                    );
+                }
+            }
+            Ok(())
+        }
+        Cmd::History { limit } => {
+            let list = transfers::list_recent(&db, limit)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&list)?);
+            } else if list.is_empty() {
+                println!("暂无传输历史");
+            } else {
+                for item in list {
+                    let s = |k: &str| item.get(k).map(|v| v.to_string()).unwrap_or_default();
+                    println!(
+                        "{}  {:<4}  {:<24}  files={}  {}",
+                        s("started_at").trim_matches('"'),
+                        s("direction").trim_matches('"'),
+                        s("status").trim_matches('"'),
+                        s("file_count"),
+                        s("remote").trim_matches('"')
+                    );
+                }
+            }
             Ok(())
         }
         Cmd::Discover { seconds } => {
             let sock =
                 discovery::open_listen_socket().context("监听发现端口失败（可能已有实例占用）")?;
-            println!("监听局域网广播 {seconds} 秒…");
+            if !cli.json {
+                println!("监听局域网广播 {seconds} 秒…");
+            }
             let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
             while std::time::Instant::now() < deadline {
                 if let Some(d) = discovery::poll_announce(&sock, now_ms())? {
                     if d.payload.device_id != identity.device_id().to_string() {
-                        println!(
-                            "{}\t{}\t{}\t{}",
-                            d.payload.device_id,
-                            d.payload.display_name,
-                            d.payload.platform,
-                            d.source_ip
-                        );
+                        if cli.json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "device_id": d.payload.device_id,
+                                    "display_name": d.payload.display_name,
+                                    "platform": d.payload.platform,
+                                    "source_ip": d.source_ip.to_string(),
+                                })
+                            );
+                        } else {
+                            println!(
+                                "{}\t{}\t{}\t{}",
+                                d.payload.device_id,
+                                d.payload.display_name,
+                                d.payload.platform,
+                                d.source_ip
+                            );
+                        }
                     }
                 } else {
                     tokio::time::sleep(Duration::from_millis(100)).await;

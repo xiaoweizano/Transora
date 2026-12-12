@@ -92,6 +92,45 @@ impl BrowserEndpoint {
 }
 // ── V1.1：浏览器临时会话（一次性邀请 → 上传） ──
 
+/// 增量 SHA-256（大文件分块计算摘要；WebCrypto 无原生增量接口）。
+#[wasm_bindgen]
+pub struct JsSha256 {
+    hasher: sha2::Sha256,
+}
+
+#[wasm_bindgen]
+impl JsSha256 {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> JsSha256 {
+        use sha2::Digest;
+        JsSha256 {
+            hasher: sha2::Sha256::new(),
+        }
+    }
+
+    /// 追加一块数据。
+    pub fn update(&mut self, chunk: &[u8]) {
+        use sha2::Digest;
+        self.hasher.update(chunk);
+    }
+
+    /// 完成并返回 hex 摘要。
+    pub fn finalize_hex(&mut self) -> String {
+        use sha2::Digest;
+        hex::encode(self.hasher.finalize())
+    }
+}
+
+impl Default for JsSha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn js_err(msg: String) -> JsError {
+    JsError::new(&msg)
+}
+
 /// 加入结果（握手成功后返回）。
 #[wasm_bindgen]
 pub struct BrowserSession {
@@ -99,10 +138,14 @@ pub struct BrowserSession {
     conn: iroh::endpoint::Connection,
     session_id: String,
     desktop_name: String,
+    /// 上传流状态（begin_upload 打开的 bi 流 + 任务 id）。
+    upload_state: Option<UploadState>,
 }
 
-fn js_err(msg: String) -> JsError {
-    JsError::new(&msg)
+struct UploadState {
+    send: iroh::endpoint::SendStream,
+    recv: iroh::endpoint::RecvStream,
+    task_id: String,
 }
 
 /// 写帧：4 字节大端长度 + body（与桌面端 protocol::encode 一致）。
@@ -190,6 +233,7 @@ impl BrowserSession {
             conn,
             session_id: ack["session_id"].as_str().unwrap_or_default().to_string(),
             desktop_name: ack["desktop_name"].as_str().unwrap_or_default().to_string(),
+            upload_state: None,
         })
     }
 
@@ -201,13 +245,17 @@ impl BrowserSession {
         self.desktop_name.clone()
     }
 
-    /// 上传一个文件（sha256_hex 由 JS 用 WebCrypto 计算后传入）。
-    pub async fn upload(
-        &self,
+    /// 开始上传：打开流、发 manifest、等接收方确认（大文件分块上传的第一步）。
+    /// 一次会话内同时只支持一个上传任务。
+    pub async fn begin_upload(
+        &mut self,
         name: &str,
         sha256_hex: &str,
-        data: &[u8],
-    ) -> Result<bool, JsError> {
+        size: u64,
+    ) -> Result<(), JsError> {
+        if self.upload_state.is_some() {
+            return Err(js_err("已有上传进行中".into()));
+        }
         let (mut send, mut recv) = self
             .conn
             .open_bi()
@@ -219,7 +267,7 @@ impl BrowserSession {
             "v": {
                 "protocol_version": 1,
                 "task_id": task_id,
-                "files": [{ "name": name, "size": data.len() as u64, "sha256": sha256_hex }],
+                "files": [{ "name": name, "size": size, "sha256": sha256_hex }],
             }
         });
         write_frame(&mut send, &serde_json::to_vec(&manifest).unwrap()).await?;
@@ -231,14 +279,50 @@ impl BrowserSession {
                 ack["v"]["reason"].as_str().unwrap_or("接收方拒绝").to_string(),
             ));
         }
-        send.write_all(data)
+        self.upload_state = Some(UploadState { send, recv, task_id });
+        Ok(())
+    }
+
+    /// 上传一块数据（顺序追加；块大小任意，建议 64 KiB~1 MiB）。
+    pub async fn upload_chunk(&mut self, chunk: &[u8]) -> Result<(), JsError> {
+        let state = self
+            .upload_state
+            .as_mut()
+            .ok_or_else(|| js_err("未开始上传".into()))?;
+        state
+            .send
+            .write_all(chunk)
             .await
             .map_err(|e| js_err(format!("发送数据失败: {e}")))?;
-        let _ = send.finish();
-        let result_body = read_frame(&mut recv).await?;
+        Ok(())
+    }
+
+    /// 结束上传：发送完毕、读校验结果。
+    pub async fn finish_upload(&mut self) -> Result<bool, JsError> {
+        let state = self
+            .upload_state
+            .take()
+            .ok_or_else(|| js_err("未开始上传".into()))?;
+        let _ = state.send.finish();
+        let result_body = read_frame(&mut state.recv).await?;
         let result: serde_json::Value = serde_json::from_slice(&result_body)
             .map_err(|e| js_err(format!("结果解析失败: {e}")))?;
         Ok(result["v"]["verified"].as_bool().unwrap_or(false))
+    }
+
+    /// 上传一个文件（兼容接口：内部走 begin/chunk/finish 分块路径）。
+    pub async fn upload(
+        &mut self,
+        name: &str,
+        sha256_hex: &str,
+        data: &[u8],
+    ) -> Result<bool, JsError> {
+        self.begin_upload(name, sha256_hex, data.len() as u64).await?;
+        // 1 MiB 分块发送（wasm 内存友好；桌面端接收本就是流式）
+        for chunk in data.chunks(1 << 20) {
+            self.upload_chunk(chunk).await?;
+        }
+        self.finish_upload().await
     }
 
     pub fn close(&self) {
@@ -246,31 +330,24 @@ impl BrowserSession {
     }
 }
 
-// ── 桌面 → 浏览器（接收） ──
-
-/// 接收到的文件（JS 通过 getter 取 name/data）。
-#[wasm_bindgen]
-pub struct ReceivedFile {
-    name: String,
-    verified: bool,
-    data: Vec<u8>,
-}
-
-#[wasm_bindgen]
-impl ReceivedFile {
-    #[wasm_bindgen(getter)]
-    pub fn name(&self) -> String { self.name.clone() }
-    #[wasm_bindgen(getter)]
-    pub fn verified(&self) -> bool { self.verified }
-    /// 文件字节（JS 侧为 Uint8Array）。
-    pub fn data(&self) -> Vec<u8> { self.data.clone() }
-}
+// ── 桌面 → 浏览器（接收，流式分块） ──
 
 #[wasm_bindgen]
 impl BrowserSession {
-    /// 等待并接收桌面端发起的一个传输任务（单次调用完成整个任务）。
+    /// 等待并接收桌面端发起的一个传输任务（流式分块交付给 JS，不整块驻留内存）。
+    ///
+    /// JS 回调：
+    /// - `on_file_start(name: string, size: number)` — 每个文件开始；
+    /// - `on_chunk(chunk: Uint8Array)` — 数据块（顺序追加；JS 可边收边写盘）；
+    /// - `on_file_done(verified: boolean)` — 每个文件结束（SHA-256 校验结果）。
+    ///
     /// 返回 None 表示会话已关闭。
-    pub async fn receive_next(&self) -> Result<Option<Vec<ReceivedFile>>, JsError> {
+    pub async fn receive_next(
+        &self,
+        on_file_start: js_sys::Function,
+        on_chunk: js_sys::Function,
+        on_file_done: js_sys::Function,
+    ) -> Result<Option<()>, JsError> {
         use sha2::Digest;
         let (mut send, mut recv) = match self.conn.accept_bi().await {
             Ok(s) => s,
@@ -279,42 +356,42 @@ impl BrowserSession {
         let manifest_body = read_frame(&mut recv).await?;
         let manifest: serde_json::Value = serde_json::from_slice(&manifest_body)
             .map_err(|e| js_err(format!("manifest 解析失败: {e}")))?;
-        let empty = Vec::new();
-        let files = manifest["v"]["files"].as_array().unwrap_or(&empty);
         if manifest["t"].as_str() != Some("Manifest") {
             return Err(js_err("协议错误：期待 Manifest".into()));
         }
+        let empty = Vec::new();
+        let files = manifest["v"]["files"].as_array().unwrap_or(&empty);
         // 浏览器端同样不静默接收：由 JS 层调用前确认；此处直接接受
         // （Web 页面在 receive_next 前展示确认对话框）。
         let ack = serde_json::json!({ "t": "Ack", "v": { "accept": true, "reason": null, "resume": [] } });
         write_frame(&mut send, &serde_json::to_vec(&ack).unwrap()).await?;
-        let mut out = Vec::with_capacity(files.len());
+        let call = |f: &js_sys::Function, args: &[JsValue]| -> Result<(), JsError> {
+            f.apply(&JsValue::NULL, args)
+                .map(|_| ())
+                .map_err(|e| js_err(format!("JS 回调失败: {e:?}")))
+        };
+        let mut buf = vec![0u8; 64 * 1024];
         for f in files {
             let name = f["name"].as_str().unwrap_or("unnamed").to_string();
             let size = f["size"].as_u64().unwrap_or(0);
             let expected = f["sha256"].as_str().unwrap_or_default().to_string();
+            call(&on_file_start, &[name.into(), size.into()])?;
             let mut hasher = sha2::Sha256::new();
-            let mut data = Vec::with_capacity(size as usize);
             let mut remaining = size;
-            let mut buf = vec![0u8; 64 * 1024];
             while remaining > 0 {
                 let want = (buf.len() as u64).min(remaining) as usize;
                 recv.read_exact(&mut buf[..want])
                     .await
                     .map_err(|e| js_err(format!("数据流中断: {e}")))?;
                 hasher.update(&buf[..want]);
-                data.extend_from_slice(&buf[..want]);
+                call(&on_chunk, &[js_sys::Uint8Array::from(&buf[..want]).into()])?;
                 remaining -= want as u64;
             }
-            let got = hex::encode(hasher.finalize());
-            out.push(ReceivedFile {
-                name,
-                verified: got == expected,
-                data,
-            });
+            let verified = hex::encode(hasher.finalize()) == expected;
+            call(&on_file_done, &[verified.into()])?;
         }
         // 等桌面端最终结果（以本地校验为准，此处仅确认协议完成）
         let _ = read_frame(&mut recv).await;
-        Ok(Some(out))
+        Ok(Some(()))
     }
 }

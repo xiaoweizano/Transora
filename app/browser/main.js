@@ -196,7 +196,7 @@ async function main() {
               });
           }
         );
-        if (done == null) break; // 会话关闭
+        if (!done) break; // 会话关闭
       } catch (e) {
         console.error(e);
         if (li) li.textContent += " — 失败";

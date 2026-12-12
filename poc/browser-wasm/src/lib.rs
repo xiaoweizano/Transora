@@ -114,10 +114,11 @@ impl JsSha256 {
         self.hasher.update(chunk);
     }
 
-    /// 完成并返回 hex 摘要。
+    /// 完成并返回 hex 摘要（消费 hasher；再次 update 会得到空摘要，调用方不应复用）。
     pub fn finalize_hex(&mut self) -> String {
         use sha2::Digest;
-        hex::encode(self.hasher.finalize())
+        let hasher = std::mem::replace(&mut self.hasher, sha2::Sha256::new());
+        hex::encode(hasher.finalize())
     }
 }
 
@@ -279,7 +280,7 @@ impl BrowserSession {
                 ack["v"]["reason"].as_str().unwrap_or("接收方拒绝").to_string(),
             ));
         }
-        self.upload_state = Some(UploadState { send, recv, task_id });
+        self.upload_state = Some(UploadState { send, recv });
         Ok(())
     }
 
@@ -299,7 +300,7 @@ impl BrowserSession {
 
     /// 结束上传：发送完毕、读校验结果。
     pub async fn finish_upload(&mut self) -> Result<bool, JsError> {
-        let state = self
+        let mut state = self
             .upload_state
             .take()
             .ok_or_else(|| js_err("未开始上传".into()))?;
@@ -341,17 +342,17 @@ impl BrowserSession {
     /// - `on_chunk(chunk: Uint8Array)` — 数据块（顺序追加；JS 可边收边写盘）；
     /// - `on_file_done(verified: boolean)` — 每个文件结束（SHA-256 校验结果）。
     ///
-    /// 返回 None 表示会话已关闭。
+    /// 返回 false 表示会话已关闭。
     pub async fn receive_next(
         &self,
         on_file_start: js_sys::Function,
         on_chunk: js_sys::Function,
         on_file_done: js_sys::Function,
-    ) -> Result<Option<()>, JsError> {
+    ) -> Result<bool, JsError> {
         use sha2::Digest;
         let (mut send, mut recv) = match self.conn.accept_bi().await {
             Ok(s) => s,
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(false), // 会话已关闭
         };
         let manifest_body = read_frame(&mut recv).await?;
         let manifest: serde_json::Value = serde_json::from_slice(&manifest_body)
@@ -366,7 +367,11 @@ impl BrowserSession {
         let ack = serde_json::json!({ "t": "Ack", "v": { "accept": true, "reason": null, "resume": [] } });
         write_frame(&mut send, &serde_json::to_vec(&ack).unwrap()).await?;
         let call = |f: &js_sys::Function, args: &[JsValue]| -> Result<(), JsError> {
-            f.apply(&JsValue::NULL, args)
+            let arr = js_sys::Array::new();
+            for a in args {
+                arr.push(a);
+            }
+            f.apply(&JsValue::NULL, &arr)
                 .map(|_| ())
                 .map_err(|e| js_err(format!("JS 回调失败: {e:?}")))
         };
@@ -392,6 +397,6 @@ impl BrowserSession {
         }
         // 等桌面端最终结果（以本地校验为准，此处仅确认协议完成）
         let _ = read_frame(&mut recv).await;
-        Ok(Some(()))
+        Ok(true)
     }
 }

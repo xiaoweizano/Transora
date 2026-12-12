@@ -416,6 +416,27 @@ body {
   color: #b58a2c;
 }
 
+/* 企业策略（V2.0）：纳管状态徽标与只读策略摘要 */
+.policy-badge {
+  font-size: 13px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted, #7a7a7a);
+}
+
+.policy-badge.on {
+  border-color: var(--tech-blue);
+  color: var(--tech-blue);
+}
+
+.policy-list {
+  margin: 4px 0 8px;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
 .resume-note {
   color: var(--tech-blue);
 }

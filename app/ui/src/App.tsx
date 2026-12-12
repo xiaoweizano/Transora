@@ -103,6 +103,15 @@ export default function App() {
   const [browserSessions, setBrowserSessions] = useState<
     { session_id: string; browser: string; expires_at: number }[]
   >([]);
+  // 企业管理策略（V2.0）：只读展示 + 手动拉取
+  const [policyInfo, setPolicyInfo] = useState<{
+    managed: boolean;
+    last_refresh: number | null;
+    policy: Record<string, unknown>;
+  } | null>(null);
+  const [policyBase, setPolicyBase] = useState<string>("");
+  const [policyToken, setPolicyToken] = useState<string>("");
+  const [policyBusy, setPolicyBusy] = useState<boolean>(false);
   const unlisteners = useRef<UnlistenFn[]>([]);
   const selectedTargetRef = useRef<string>("");
   useEffect(() => {
@@ -125,6 +134,31 @@ export default function App() {
       .then(setBrowserSessions)
       .catch(() => {});
 
+  type PolicyInfo = { managed: boolean; last_refresh: number | null; policy: Record<string, unknown> };
+  const refreshPolicy = () => invoke<PolicyInfo>("get_policy").then(setPolicyInfo).catch(() => {});
+
+  /** 从控制面拉取企业策略（设备 token 只随本次请求，不落库）。 */
+  const pullPolicy = async () => {
+    if (!policyBase.trim() || !policyToken.trim()) {
+      setToast({ ok: false, text: t("请填写控制面地址与设备 token") });
+      return;
+    }
+    setPolicyBusy(true);
+    try {
+      await invoke("refresh_policy", {
+        baseUrl: policyBase.trim(),
+        deviceToken: policyToken.trim(),
+      });
+      setPolicyToken(""); // token 用后即弃，不回显
+      await refreshPolicy();
+      setToast({ ok: true, text: t("企业策略已更新") });
+    } catch (e) {
+      setToast({ ok: false, text: String(e) });
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
+
   useEffect(() => {
     invoke<IdentityInfo>("get_identity").then(setIdentity).catch(() => {});
     invoke<string>("get_receive_dir").then(setReceiveDir).catch(() => {});
@@ -141,6 +175,7 @@ export default function App() {
     refreshHistory();
     refreshGroups();
     refreshBrowserSessions();
+    refreshPolicy();
 
     // 拖放发送：拖入文件到窗口 → 直接向当前选中设备发送
     const dragUnlisten = getCurrentWebviewWindow().onDragDropEvent((event) => {
@@ -652,7 +687,7 @@ export default function App() {
                 Relay 用于跨网络兜底转发（只转发加密流量）。修改后需重启生效。
               </p>
               <div className="setting-row">
-                <span>浏览器临时会话（V1.1）</span>
+                <span>{t("浏览器临时会话（V1.1）")}</span>
                 <button className="btn-small" onClick={createBrowserInvite}>{t("生成邀请链接")}</button>
               </div>
               <div className="setting-inline">
@@ -678,6 +713,63 @@ export default function App() {
                   )}
                 </div>
               )}
+              {/* 企业管理策略（V2.0）：只读展示 + 手动拉取；无旁路开关 */}
+              <div className="setting-row">
+                <span>{t("企业管理策略")}</span>
+                <span className={`policy-badge ${policyInfo?.managed ? "on" : ""}`}>
+                  {policyInfo?.managed ? t("已纳管（策略强制生效）") : t("未纳管（不受企业策略限制）")}
+                </span>
+              </div>
+              {policyInfo?.managed && (
+                <ul className="policy-list">
+                  <li>
+                    {t("Relay")}：{policyInfo.policy.relay_allowed ? t("允许") : t("禁止")}
+                    {!!(policyInfo.policy.relay_urls as string[] | undefined)?.length &&
+                      `（白名单 ${(policyInfo.policy.relay_urls as string[]).join(", ")}）`}
+                  </li>
+                  <li>
+                    {t("外部设备")}：{policyInfo.policy.external_devices ? t("允许") : t("禁止")}
+                  </li>
+                  <li>
+                    {t("单文件上限")}：{fmtBytes(Number(policyInfo.policy.max_file_bytes ?? 0))}
+                    {" · "}
+                    {t("任务文件数上限")}：{String(policyInfo.policy.max_files_per_task ?? "")}
+                  </li>
+                  <li>
+                    {t("允许平台")}：
+                    {(policyInfo.policy.allowed_platforms as string[] | undefined)?.join(", ") || "—"}
+                  </li>
+                  {policyInfo.last_refresh && (
+                    <li className="muted">
+                      {t("上次拉取")}：{new Date(policyInfo.last_refresh * 1000).toLocaleString()}
+                    </li>
+                  )}
+                </ul>
+              )}
+              <p className="muted">
+                {t("企业策略由管理员下发并在本机强制执行；策略优先于个人设置，不提供关闭选项。")}
+              </p>
+              <div className="setting-inline">
+                <input
+                  placeholder={t("控制面地址（如 http://control.example.com:8800）")}
+                  aria-label={t("控制面地址")}
+                  value={policyBase}
+                  onChange={(e) => setPolicyBase(e.target.value)}
+                />
+                <input
+                  type="password"
+                  placeholder={t("设备 token（仅本次请求使用）")}
+                  aria-label={t("设备 token")}
+                  value={policyToken}
+                  onChange={(e) => setPolicyToken(e.target.value)}
+                />
+                <button className="btn-small" onClick={pullPolicy} disabled={policyBusy}>
+                  {policyBusy ? t("拉取中…") : t("拉取策略")}
+                </button>
+              </div>
+              <p className="muted">
+                {t("拉取失败时保留上次策略（离线可用）；成功拉取后设备即纳入管理，不能自行退出。")}
+              </p>
               <ul className="history">
                 {browserSessions.map((bs) => (
                   <li key={bs.session_id}>

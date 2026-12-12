@@ -1,5 +1,25 @@
 # 变更日志
 
+## 功能收尾批次（2026-12-12，commits 49dc2f2 → d1f667b）
+
+### V2.0 客户端策略模块（49dc2f2）
+- `transora-core::policy::PolicyManager`：策略缓存（`policy.json`）、`refresh()` 拉取
+  `GET /v1/policies/effective`（Bearer 设备 token，10s 超时）、失败保留缓存（离线可用）
+- **未纳管放行**：从未收到企业策略时不强制任何限制，个人版行为不变；收到后全链路强制
+- 桌面端接线：发送/接收/浏览器会话的传输上限与外部设备校验、Relay 白名单（设置与启动）、
+  `get_policy` / `refresh_policy` 命令（只读展示，无旁路开关）
+- 测试：缓存往返/损坏回退/离线保留/纳管前后行为（含本地 TCP 假控制面）
+
+### 浏览器大文件分块（e5e7300 → d1f667b）
+- wasm：`JsSha256` 增量摘要（WebCrypto 无增量接口）、上传三阶段
+  `begin_upload`/`upload_chunk`/`finish_upload`、接收 `receive_next` 回调流式交付
+- Web 页面：`File.slice()` 1 MiB 分块上传（两遍扫描：摘要→发送）、
+  File System Access API 直接写盘（内存恒定），不支持时回退内存分段
+
+### Android 深链重构（a22032d → 4fe358b）
+- `DeepLinkBus`：SharedFlow 事件总线 + 冷启动 pending 暂存，替代 Activity 持有 ViewModel 转发
+- JVM 单测（pending 保留最新、冷启动消费后清空、实时事件不重不漏）；CI 加 `testDebugUnitTest`
+
 ## CI 首跑修复（2026-12-12，commits 664f47d → 4f42f05）
 
 - GitHub Actions 首跑 5 轮修复后 7/7 job 全绿（三平台 test、wasm、uniffi、android-build、控制面）

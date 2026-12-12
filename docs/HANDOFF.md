@@ -70,12 +70,17 @@ CI 产物：`browser-wasm-pkg`（部署到 `app/browser/pkg/`）、`uniffi-kotli
 ## 6. 后续开发建议（V2.0 正式启动时）
 
 1. 控制面 PoC → 正式实现：按设计稿换 PostgreSQL + 迁移 + OIDC（先确认目标客户优先级）
-2. 客户端 policy 模块（transora-core）：消费 `/v1/policies/effective` 并本地强制
+2. ~~客户端 policy 模块（transora-core）：消费 `/v1/policies/effective` 并本地强制~~
+   → **客户端侧已完成（2026-12-12，49dc2f2）**：`PolicyManager`（缓存/拉取/离线保留/未纳管放行），
+   桌面端传输/接收/Relay 链路已接线，`get_policy`/`refresh_policy` 命令；待与服务端联调
 3. 审计上报（最小元数据）端到端联调
 4. 设备组服务端化（当前为本地分组）
 
 ## 7. 已记录的遗留（低优先级）
 
-- 浏览器会话大文件分块（当前整块发送）
-- 深链正式实现建议 Flow/Event 总线（Android 当前用 Activity 引用转发）
+- ~~浏览器会话大文件分块（当前整块发送）~~ → **已完成（2026-12-12，e5e7300）**：
+  wasm 新增增量 SHA-256、上传三阶段分块（`begin_upload`/`upload_chunk`/`finish_upload`）、
+  接收回调流式交付；Web 页面支持 File System Access API 直接落盘（内存恒定）
+- ~~深链正式实现建议 Flow/Event 总线（Android 当前用 Activity 引用转发）~~ → **已完成（2026-12-12，a22032d）**：
+  `DeepLinkBus`（SharedFlow + 冷启动 pending），Activity 不再持有 ViewModel，附 JVM 单测
 - `chrono` unmaintained（iroh 传递依赖，无漏洞，随升级观察）

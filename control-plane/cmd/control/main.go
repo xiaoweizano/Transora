@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -57,7 +58,39 @@ type DB struct {
 	Orgs     map[string]*Org    `json:"orgs"`
 	Devices  map[string]*Device `json:"devices"`
 	Policies map[string]*Policy `json:"policies"` // org_id → policy
+	Audit    []*AuditEvent      `json:"audit"`    // 最小元数据审计事件（追加写）
 }
+
+// AuditEvent：传输/管理操作的最小元数据审计。
+// 隐私原则（docs/design/control-plane.md §5）：默认不记录文件名、路径或文件内容；
+// 仅白名单字段落库，未知字段一律丢弃。
+type AuditEvent struct {
+	ID          string `json:"id"`
+	OrgID       string `json:"org_id"`
+	ActorDevice string `json:"actor_device"` // 发起端设备 ID（iroh EndpointId）
+	PeerDevice  string `json:"peer_device"`  // 接收端设备 ID（浏览器会话记为 "browser"）
+	Direction   string `json:"direction"`    // send | recv
+	Bytes       int64  `json:"bytes"`
+	FileCount   int    `json:"file_count"`
+	Result      string `json:"result"`      // ok | rejected | failed | cancelled
+	Connection  string `json:"connection"`  // direct | relay | lan
+	OccurredAt  string `json:"occurred_at"` // RFC3339（客户端时钟）
+	ReceivedAt  string `json:"received_at"` // RFC3339（服务端时钟）
+}
+
+// 上报事件的白名单校验（隐私约束）：只接受已知字段与枚举值。
+var (
+	validDirections = map[string]bool{"send": true, "recv": true}
+	validResults    = map[string]bool{"ok": true, "rejected": true, "failed": true, "cancelled": true}
+	validConns      = map[string]bool{"direct": true, "relay": true, "lan": true}
+)
+
+const (
+	maxAuditBatch       = 200     // 单次上报最多事件数
+	maxAuditBytes       = 1 << 20 // 单次上报请求体上限
+	maxAuditQueryLimit  = 1000    // 查询返回上限
+	auditRetentionTrunc = 10000   // PoC 保留上限（正式实现按组织策略与期限清理）
+)
 
 func loadDB(path string) (*DB, error) {
 	db := &DB{path: path, Orgs: map[string]*Org{}, Devices: map[string]*Device{}, Policies: map[string]*Policy{}}
@@ -66,7 +99,26 @@ func loadDB(path string) (*DB, error) {
 			return nil, err
 		}
 	}
+	if db.Orgs == nil {
+		db.Orgs = map[string]*Org{}
+	}
+	if db.Devices == nil {
+		db.Devices = map[string]*Device{}
+	}
+	if db.Policies == nil {
+		db.Policies = map[string]*Policy{}
+	}
 	return db, nil
+}
+
+// deviceByToken：按 Bearer 设备 token 查找设备（constant-ish；PoC 线性扫描）。
+func (db *DB) deviceByToken(authHeader string) (*Device, bool) {
+	for _, d := range db.Devices {
+		if "Bearer "+d.DeviceToken == authHeader {
+			return d, true
+		}
+	}
+	return nil, false
 }
 
 func (db *DB) save() error {
@@ -257,6 +309,114 @@ func (s *server) listDevices(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, out)
 }
 
+// 设备上报审计事件（批量）。
+// POST /v1/audit  Authorization: Bearer <device_token>
+// body: {"events":[{actor_device,peer_device,direction,bytes,file_count,result,connection,occurred_at}]}
+// 隐私约束：仅白名单字段入库；文件名/路径/内容永不接收。
+func (s *server) reportAudit(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Events []AuditEvent `json:"events"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuditBytes)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		s.err(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	if len(body.Events) == 0 || len(body.Events) > maxAuditBatch {
+		s.err(w, http.StatusBadRequest, "events count must be 1..200")
+		return
+	}
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	dev, ok := s.db.deviceByToken(r.Header.Get("Authorization"))
+	if !ok || dev.Status != "approved" {
+		s.err(w, http.StatusForbidden, "device not approved")
+		return
+	}
+	now := now()
+	saved := 0
+	for _, raw := range body.Events {
+		if !validDirections[raw.Direction] || !validResults[raw.Result] || !validConns[raw.Connection] {
+			s.err(w, http.StatusBadRequest, "invalid enum field (direction/result/connection)")
+			return
+		}
+		if raw.Bytes < 0 || raw.FileCount < 0 {
+			s.err(w, http.StatusBadRequest, "negative bytes/file_count")
+			return
+		}
+		// 归属与身份以服务端为准：org 取自上报设备，actor 必须与上报设备一致
+		s.db.Audit = append(s.db.Audit, &AuditEvent{
+			ID:          randToken()[:12],
+			OrgID:       dev.OrgID,
+			ActorDevice: dev.ID,
+			PeerDevice:  truncate(raw.PeerDevice, 128),
+			Direction:   raw.Direction,
+			Bytes:       raw.Bytes,
+			FileCount:   raw.FileCount,
+			Result:      raw.Result,
+			Connection:  raw.Connection,
+			OccurredAt:  truncate(raw.OccurredAt, 40),
+			ReceivedAt:  now,
+		})
+		saved++
+	}
+	// PoC 保留上限：超出时丢弃最旧（正式实现按期限与组织策略清理）
+	if len(s.db.Audit) > auditRetentionTrunc {
+		s.db.Audit = s.db.Audit[len(s.db.Audit)-auditRetentionTrunc:]
+	}
+	_ = s.db.save()
+	s.writeJSON(w, http.StatusAccepted, map[string]any{"saved": saved})
+}
+
+// 管理员查询审计事件（可选过滤：result / since / limit）。
+// GET /v1/orgs/{id}/audit?result=ok&since=RFC3339&limit=100  Authorization: Bearer <admin_token>
+func (s *server) listAudit(w http.ResponseWriter, r *http.Request) {
+	orgID := r.PathValue("id")
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	org, ok := s.db.Orgs[orgID]
+	if !ok {
+		s.err(w, http.StatusNotFound, "org not found")
+		return
+	}
+	if r.Header.Get("Authorization") != "Bearer "+org.AdminToken {
+		s.err(w, http.StatusForbidden, "admin token invalid")
+		return
+	}
+	q := r.URL.Query()
+	resultFilter := q.Get("result")
+	since := q.Get("since")
+	limit := maxAuditQueryLimit
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < limit {
+			limit = n
+		}
+	}
+	out := []*AuditEvent{}
+	for i := len(s.db.Audit) - 1; i >= 0 && len(out) < limit; i-- { // 新→旧
+		e := s.db.Audit[i]
+		if e.OrgID != orgID {
+			continue
+		}
+		if resultFilter != "" && e.Result != resultFilter {
+			continue
+		}
+		if since != "" && e.ReceivedAt < since { // RFC3339 可字典序比较
+			continue
+		}
+		out = append(out, e)
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+// 单行字段截断（防超长输入撑大存储）。
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8800", "监听地址")
 	dataPath := flag.String("data", "control-data.json", "数据文件")
@@ -275,6 +435,8 @@ func main() {
 	mux.HandleFunc("POST /v1/devices/{id}/approve", s.deviceAction("approve"))
 	mux.HandleFunc("POST /v1/devices/{id}/revoke", s.deviceAction("revoke"))
 	mux.HandleFunc("GET /v1/policies/effective", s.effectivePolicy)
+	mux.HandleFunc("POST /v1/audit", s.reportAudit)
+	mux.HandleFunc("GET /v1/orgs/{id}/audit", s.listAudit)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})

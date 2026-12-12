@@ -1,5 +1,17 @@
 # 变更日志
 
+## CI 首跑修复（2026-12-12，commits 664f47d → 4f42f05）
+
+- GitHub Actions 首跑 5 轮修复后 7/7 job 全绿（三平台 test、wasm、uniffi、android-build、控制面）
+- CI 配置：test 加 `working-directory: app` 与前端构建/Linux GTK 依赖；`setup-android` v3→v4；
+  deny.toml 补 `Unlicense`/`BSL-1.0`；workspace `exclude` 声明 transora-ffi 独立构建
+- 顺带修复的真实缺陷：
+  - Go：`crypto/rand` 缺失导入；`main_test.go` 包位置错误
+  - Rust：密钥文件改为 0600 直接创建（原先先 chmod 后写，Linux 上失败且存在权限窗口）；
+    顶层符号链接改用 `symlink_metadata` 拒绝（原先 `metadata` 会跟随链接）
+  - Android FFI：`get_retry_paths` 生命周期错误；Kotlin 空安全 ×2 与失效 Compose 导入
+- 文档：仓库首页 01~11 规划文档移至 `docs/planning/`；git 历史清除 164 MiB 测试产物
+
 ## V1.0 开发中（2026-12-09）
 
 ### Phase 0：技术验证（commit a1dafd5）

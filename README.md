@@ -2,8 +2,8 @@
 
 跨平台、跨网络的点对点文件传输工具 — **Files Move Freely.**
 
-品牌角色：Capy（水豚信使）。当前状态：**V1.0–V1.5 功能与代码完成**（Windows 实机开发验证；
-macOS/Linux、浏览器、Android 的构建验证在 CI，实机验收待设备）。
+品牌角色：Capy（水豚信使）。当前状态：**V1.0–V1.5 功能与代码完成，GitHub CI 全绿（7/7 job）**
+（Windows 实机开发验证；macOS/Linux、浏览器、Android 的构建与测试已在 CI 验证，实机验收待设备）。
 
 ## 仓库结构
 
@@ -48,7 +48,7 @@ macOS/Linux、浏览器、Android 的构建验证在 CI，实机验收待设备�
 前置：Rust 1.85+、Node 22+；Windows 打包需 NSIS；Android 需 SDK/NDK（CI 已配置）。
 
 ```bash
-cd app && cargo test --workspace        # 68/68
+cd app && cargo test --workspace        # 78/78
 cd app/ui && npm install && npm run build
 npx @tauri-apps/cli build --bundles nsis
 cargo run -p transora-core --example bench --release -- 512   # 性能基准

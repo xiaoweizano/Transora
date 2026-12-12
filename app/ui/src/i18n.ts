@@ -53,6 +53,29 @@ export function t(zh: string): string {
 }
 
 const EN: Record<string, string> = {
+  // 企业策略（V2.0）
+  "企业管理策略": "Organization policy",
+  "已纳管（策略强制生效）": "Managed (policy enforced)",
+  "未纳管（不受企业策略限制）": "Not managed (no org restrictions)",
+  "允许": "Allowed",
+  "禁止": "Blocked",
+  "外部设备": "External devices",
+  "单文件上限": "Max file size",
+  "任务文件数上限": "Max files per task",
+  "允许平台": "Allowed platforms",
+  "上次拉取": "Last fetched",
+  "企业策略由管理员下发并在本机强制执行；策略优先于个人设置，不提供关闭选项。":
+    "Organization policy is issued by your admin and enforced locally. It overrides personal settings and cannot be disabled.",
+  "控制面地址": "Control plane URL",
+  "控制面地址（如 http://control.example.com:8800）": "Control plane URL (e.g. http://control.example.com:8800)",
+  "设备 token": "Device token",
+  "设备 token（仅本次请求使用）": "Device token (used for this request only)",
+  "拉取策略": "Fetch policy",
+  "拉取中…": "Fetching…",
+  "请填写控制面地址与设备 token": "Please fill in the control plane URL and device token",
+  "企业策略已更新": "Organization policy updated",
+  "拉取失败时保留上次策略（离线可用）；成功拉取后设备即纳入管理，不能自行退出。":
+    "On failure the previous policy is kept (works offline). Once fetched, this device is managed and cannot opt out.",
   // 品牌与顶栏
   "Files Move Freely.": "Files Move Freely.",
   "指纹": "Fingerprint",

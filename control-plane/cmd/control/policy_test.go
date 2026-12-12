@@ -84,8 +84,14 @@ func TestUpdatePolicyAuthAndValidation(t *testing.T) {
 	if w := doJSON(t, mux, "PUT", "/v1/orgs/nope/policy", adminToken, good); w.Code != http.StatusNotFound {
 		t.Errorf("未知组织应 404，得到 %d", w.Code)
 	}
-	// 管理操作记入审计
+	// 成功更新 → 版本递增 + 管理操作记入审计
+	if w := doJSON(t, mux, "PUT", "/v1/orgs/"+orgID+"/policy", adminToken, good); w.Code != http.StatusOK {
+		t.Fatalf("合法策略应更新成功: %d %s", w.Code, w.Body.String())
+	}
 	if len(s.db.Audit) == 0 {
 		t.Error("策略更新应产生审计事件")
+	}
+	if got := s.db.Policies[orgID].Version; got != 2 {
+		t.Errorf("版本应递增到 2，得到 %d", got)
 	}
 }

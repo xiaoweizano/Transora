@@ -18,6 +18,7 @@ func newAuditTestServer(t *testing.T) (*server, http.Handler) {
 	mux.HandleFunc("POST /v1/orgs", s.createOrg)
 	mux.HandleFunc("POST /v1/devices", s.registerDevice)
 	mux.HandleFunc("POST /v1/devices/{id}/approve", s.deviceAction("approve"))
+	mux.HandleFunc("POST /v1/devices/{id}/revoke", s.deviceAction("revoke"))
 	mux.HandleFunc("POST /v1/audit", s.reportAudit)
 	mux.HandleFunc("GET /v1/orgs/{id}/audit", s.listAudit)
 	return s, mux

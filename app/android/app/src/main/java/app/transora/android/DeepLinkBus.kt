@@ -1,6 +1,6 @@
 package app.transora.android
 
-import kotlinx.coroutines.BufferOverflow
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 

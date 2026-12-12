@@ -203,6 +203,20 @@ fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
                 modifier = Modifier.fillMaxWidth(),
             )
             TextButton(onClick = { viewModel.setRelay(relayInput) }) { Text("保存 Relay") }
+
+            // 企业策略（V2.0）：纳管状态与摘要（只读；策略优先于个人设置）
+            Spacer(Modifier.height(8.dp))
+            if (ui.policyManaged) {
+                Text("企业策略：已纳管（强制生效）", style = MaterialTheme.typography.bodySmall)
+                Text(ui.policySummary, style = MaterialTheme.typography.bodySmall)
+                if (ui.policyLastRefresh > 0) {
+                    val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
+                        .format(java.util.Date(ui.policyLastRefresh * 1000))
+                    Text("上次拉取：$ts", style = MaterialTheme.typography.bodySmall)
+                }
+            } else {
+                Text("企业策略：未纳管（不受企业策略限制）", style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 

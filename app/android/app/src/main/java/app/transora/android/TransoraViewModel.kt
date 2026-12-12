@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.transora.ffi.FfiDevice
 import app.transora.ffi.FfiIdentity
+import app.transora.ffi.FfiPolicyManager
 import app.transora.ffi.TransoraCore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -51,6 +52,11 @@ data class AppUiState(
     val pairQrPayload: String? = null,
     /** 深链/扫码消息（一次性提示） */
     val deepLinkMessage: String? = null,
+    /** 企业策略（V2.0）：是否纳管 + 拉取时间（0=从未拉取） */
+    val policyManaged: Boolean = false,
+    val policyLastRefresh: Long = 0,
+    /** 策略摘要（展示用；未纳管时为空） */
+    val policySummary: String = "",
 )
 
 /**
@@ -59,6 +65,8 @@ data class AppUiState(
  */
 class TransoraViewModel(app: Application) : AndroidViewModel(app) {
     private var core: TransoraCore? = null
+    /** 企业策略管理器（V2.0；未纳管时所有校验放行）。 */
+    private var policy: FfiPolicyManager? = null
     private val _ui = MutableStateFlow(AppUiState())
     val ui: StateFlow<AppUiState> = _ui
 
@@ -72,13 +80,17 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             val dataDir = File(app.filesDir, "transora").apply { mkdirs() }
+            // 企业策略先于网络启动：缓存中禁用 Relay 时不带着违规 relay 启动
+            policy = runCatching { FfiPolicyManager(dataDir.absolutePath) }.getOrNull()
+            val relay = prefs.getString("relay_url", "").orEmpty().ifBlank { null }
+            val effectiveRelay = relay?.takeIf { policy?.checkRelay(it).isNullOrEmpty() }
+            refreshPolicyState()
             // UniFFI 原生库由 System.loadLibrary 加载（绑定生成时写入）
             core = TransoraCore(dataDir.absolutePath)
-            val relay = prefs.getString("relay_url", "").orEmpty().ifBlank { null }
-            core?.start(relay)
+            core?.start(effectiveRelay)
             _ui.value = _ui.value.copy(
                 identity = core?.identity(),
-                relayUrl = relay ?: "",
+                relayUrl = effectiveRelay ?: relay ?: "",
             )
             eventLoop()
         }
@@ -272,6 +284,16 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
      * Rust 层需要文件系统路径）。
      */
     fun sendFiles(deviceId: String, uris: List<Uri>) {
+        // 企业策略（V2.0）：发送前校验目标信任（未纳管时恒放行；原生层还会再校验一次）
+        val device = runCatching { core?.listDevices() }
+            .getOrNull()
+            ?.firstOrNull { it.deviceId == deviceId }
+        policy?.checkExternalDevice(device?.trusted == true)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { reason ->
+                _ui.value = _ui.value.copy(toast = reason)
+                return
+            }
         val ctx = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
             val paths = mutableListOf<String>()
@@ -288,6 +310,16 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
             if (paths.isEmpty()) {
                 _ui.value = _ui.value.copy(toast = "无法读取所选文件")
                 return@launch
+            }
+            // 企业策略：任务文件数 / 单文件大小上限
+            run {
+                val largest = paths.maxOfOrNull { File(it).length() } ?: 0L
+                val reason = policy?.checkTransfer(paths.size.toULong(), largest.toULong()).orEmpty()
+                if (reason.isNotBlank()) {
+                    _ui.value = _ui.value.copy(toast = reason)
+                    paths.forEach { runCatching { File(it).delete() } }
+                    return@launch
+                }
             }
             runCatching { core?.sendFiles(deviceId, paths) }
                 .onSuccess {
@@ -308,9 +340,48 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setRelay(url: String) {
+        // 企业策略：Relay 白名单（未纳管时放行）
+        policy?.checkRelay(url)?.takeIf { it.isNotBlank() }?.let { reason ->
+            _ui.value = _ui.value.copy(toast = reason)
+            return
+        }
         prefs.edit().putString("relay_url", url).apply()
         _ui.value = _ui.value.copy(toast = "Relay 配置已保存，重启应用后生效")
     }
+
+    /** 从控制面拉取企业策略（成功后本机纳入管理，无退出入口）。 */
+    fun refreshPolicyFromServer(baseUrl: String, deviceToken: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val pm = policy ?: return@launch
+            runCatching { pm.refresh(baseUrl.trim(), deviceToken.trim()) }
+                .onSuccess {
+                    refreshPolicyState()
+                    _ui.value = _ui.value.copy(toast = "企业策略已更新")
+                }
+                .onFailure {
+                    _ui.value = _ui.value.copy(toast = "拉取失败（保留上次策略）：${it.message}")
+                }
+        }
+    }
+
+    /** 同步策略展示状态到 UI（纳管状态 / 拉取时间 / 摘要）。 */
+    private fun refreshPolicyState() {
+        val info = runCatching { policy?.info() }.getOrNull() ?: return
+        _ui.value = _ui.value.copy(
+            policyManaged = info.managed,
+            policyLastRefresh = info.lastRefresh.toLong(),
+            policySummary = if (info.managed) summaryOf(info.policyJson) else "",
+        )
+    }
+
+    private fun summaryOf(json: String): String = runCatching {
+        val o = JSONObject(json)
+        val relay = if (o.optBoolean("relay_allowed", true)) "允许" else "禁止"
+        val external = if (o.optBoolean("external_devices", false)) "允许" else "禁止"
+        val maxFile = o.optLong("max_file_bytes", 0)
+        val maxCount = o.optInt("max_files_per_task", 0)
+        "Relay $relay · 外部设备 $external · 单文件 ≤ ${maxFile / 1024 / 1024} MiB · 文件数 ≤ $maxCount"
+    }.getOrDefault("")
 
     fun clearToast() {
         _ui.value = _ui.value.copy(toast = null)

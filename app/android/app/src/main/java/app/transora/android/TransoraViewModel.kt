@@ -66,6 +66,10 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
     private var foregroundActive = false
 
     init {
+        // 深链/扫码事件总线订阅（冷启动 pending + 实时事件）
+        viewModelScope.launch {
+            DeepLinkBus.collect { handleScannedText(it) }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val dataDir = File(app.filesDir, "transora").apply { mkdirs() }
             // UniFFI 原生库由 System.loadLibrary 加载（绑定生成时写入）

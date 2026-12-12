@@ -57,6 +57,8 @@ pub mod app_lib {
         pub browser_conns: Mutex<HashMap<String, iroh::endpoint::Connection>>,
         /// Relay 地址（浏览器邀请链接需要；None = 未配置）
         pub relay_url: Option<String>,
+        /// 企业策略（V2.0）：本地缓存 + 控制面拉取；未纳管时强制入口全部放行
+        pub policy: Arc<transora_core::policy::PolicyManager>,
     }
 
     impl AppState {
@@ -133,8 +135,10 @@ pub mod app_lib {
                 let db_path = dir.join("transora.db");
                 let db = transora_core::store::open(&db_path)?;
 
-                // Relay 配置：settings 表 key=relay_url（V1.0 手动配置；默认仅局域网）
-                let relay_url: Option<String> = db
+                // 企业策略（V2.0）：先加载策略缓存，再校验 Relay 配置
+                // （未纳管时放行；纳管且违规 → 忽略 Relay 配置，仅局域网）
+                let policy = Arc::new(transora_core::policy::PolicyManager::load_or_default(&dir));
+                let mut relay_url: Option<String> = db
                     .query_row(
                         "SELECT value FROM settings WHERE key = 'relay_url'",
                         [],
@@ -142,6 +146,10 @@ pub mod app_lib {
                     )
                     .ok()
                     .filter(|s| !s.is_empty());
+                if let Err(e) = policy.enforce_relay(relay_url.as_deref()) {
+                    tracing::warn!("企业策略禁用 Relay 配置，本次启动仅局域网: {e}");
+                    relay_url = None;
+                }
                 let manager = tauri::async_runtime::block_on(async {
                     connectivity::ConnectionManager::new(identity.clone(), relay_url.as_deref())
                         .await
@@ -216,6 +224,7 @@ pub mod app_lib {
                     ),
                     browser_conns: Mutex::new(HashMap::new()),
                     relay_url: relay_url.clone(),
+                    policy,
                 });
                 app.manage(state.clone());
                 // 关闭窗口拦截：托盘驻留时仅隐藏（可在设置中关闭该行为）
@@ -283,6 +292,8 @@ pub mod app_lib {
                 list_browser_sessions,
                 revoke_browser_session,
                 send_to_browser,
+                get_policy,
+                refresh_policy,
             ])
             .run(tauri::generate_context!())
             .expect("Transora 启动失败");
@@ -506,6 +517,11 @@ pub mod app_lib {
                 };
                 let total: u64 = ctx.manifest.files.iter().map(|f| f.size).sum();
                 let resumed_bytes: u64 = ctx.resume.iter().map(|r| r.offset).sum();
+                // 企业策略（V2.0）：浏览器访客按外部设备对待（未纳管时放行）
+                if state.policy.enforce_external_device(false).is_err() {
+                    tracing::info!(id, "企业策略拒绝：浏览器访客传输");
+                    return AcceptPolicy::Reject;
+                }
                 let _ = handle.emit(
                     "incoming-request",
                     serde_json::json!({
@@ -632,15 +648,29 @@ pub mod app_lib {
         let captured = Arc::new(Mutex::new(None::<Arc<TransferManifest>>));
         let captured2 = captured.clone();
         let handle_for_decide = handle.clone();
-        let _state_for_decide = state.clone();
+        let state_for_decide = state.clone();
         let remote_for_decide = remote.clone();
         let decide = move |ctx: transora_core::connectivity::transfer::IncomingContext| {
             let captured = captured2.clone();
             let handle = handle_for_decide.clone();
+            let state = state_for_decide.clone();
             let remote = remote_for_decide.clone();
             Box::pin(async move {
                 let manifest = ctx.manifest.clone();
                 *captured.lock().unwrap() = Some(manifest.clone());
+                // 企业策略（V2.0）：未信任设备不得发起接收（未纳管时放行）
+                {
+                    let trusted = state
+                        .db()
+                        .ok()
+                        .and_then(|db| devices::trusted_ids(&db).ok())
+                        .map(|ids| ids.contains(&remote))
+                        .unwrap_or(false);
+                    if state.policy.enforce_external_device(trusted).is_err() {
+                        tracing::info!(request_id, "企业策略拒绝：外部设备传输");
+                        return AcceptPolicy::Reject;
+                    }
+                }
                 let total: u64 = manifest.files.iter().map(|f| f.size).sum();
                 let resumed_bytes: u64 = ctx.resume.iter().map(|r| r.offset).sum();
                 tracing::info!(request_id, remote = %remote, task = %manifest.task_id, "收到传输请求，等待用户决定");
@@ -799,15 +829,29 @@ pub mod app_lib {
         let captured = Arc::new(Mutex::new(None::<Arc<TransferManifest>>));
         let captured2 = captured.clone();
         let handle_for_decide = handle.clone();
-        let _state_for_decide = state.clone();
+        let state_for_decide = state.clone();
         let remote_for_decide = remote.clone();
         let decide = move |ctx: transora_core::connectivity::transfer::IncomingContext| {
             let captured = captured2.clone();
             let handle = handle_for_decide.clone();
+            let state = state_for_decide.clone();
             let remote = remote_for_decide.clone();
             Box::pin(async move {
                 let manifest = ctx.manifest.clone();
                 *captured.lock().unwrap() = Some(manifest.clone());
+                // 企业策略（V2.0）：未信任设备不得发起接收（未纳管时放行）
+                {
+                    let trusted = state
+                        .db()
+                        .ok()
+                        .and_then(|db| devices::trusted_ids(&db).ok())
+                        .map(|ids| ids.contains(&remote))
+                        .unwrap_or(false);
+                    if state.policy.enforce_external_device(trusted).is_err() {
+                        tracing::info!(request_id, "企业策略拒绝：外部设备传输");
+                        return AcceptPolicy::Reject;
+                    }
+                }
                 let total: u64 = manifest.files.iter().map(|f| f.size).sum();
                 let resumed_bytes: u64 = ctx.resume.iter().map(|r| r.offset).sum();
                 tracing::info!(request_id, remote = %remote, task = %manifest.task_id, "收到传输请求，等待用户决定");
@@ -1073,6 +1117,21 @@ pub mod app_lib {
         let files: Vec<(PathBuf, String)> =
             transora_core::transfer::expand_send_paths(&input).map_err(|e| e.to_string())?;
 
+        // 企业策略（V2.0）：文件数/大小上限；浏览器邀请访客按外部设备对待
+        {
+            let max_file_bytes = files
+                .iter()
+                .filter_map(|(p, _)| std::fs::metadata(p).ok().map(|m| m.len()))
+                .max()
+                .unwrap_or(0);
+            s.policy
+                .enforce_transfer(files.len(), max_file_bytes)
+                .map_err(|e| e.to_string())?;
+            s.policy
+                .enforce_external_device(false)
+                .map_err(|e| e.to_string())?;
+        }
+
         // 预建历史（发送方向；SHA-256 会话内完成）
         {
             let db = s.db().map_err(|e| e.to_string())?;
@@ -1180,6 +1239,27 @@ pub mod app_lib {
         let input: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
         let files: Vec<(PathBuf, String)> =
             transora_core::transfer::expand_send_paths(&input).map_err(|e| e.to_string())?;
+
+        // 企业策略（V2.0）：任务文件数/单文件大小上限 + 目标设备信任（未纳管时放行）
+        {
+            let max_file_bytes = files
+                .iter()
+                .filter_map(|(p, _)| std::fs::metadata(p).ok().map(|m| m.len()))
+                .max()
+                .unwrap_or(0);
+            s.policy
+                .enforce_transfer(files.len(), max_file_bytes)
+                .map_err(|e| e.to_string())?;
+            let trusted = s
+                .db()
+                .ok()
+                .and_then(|db| transora_core::store::devices::trusted_ids(&db).ok())
+                .map(|ids| ids.contains(&device_id))
+                .unwrap_or(false);
+            s.policy
+                .enforce_external_device(trusted)
+                .map_err(|e| e.to_string())?;
+        }
 
         // 预建历史记录（发送前；SHA-256 在会话内完成）
         {
@@ -1361,6 +1441,16 @@ pub mod app_lib {
     /// 修改 Relay 地址（写入 settings；重启生效）。空字符串 = 禁用 Relay（仅局域网）。
     #[tauri::command]
     fn set_relay_url(state: tauri::State<'_, Arc<AppState>>, url: String) -> Result<(), String> {
+        // 企业策略（V2.0）：Relay 白名单（未纳管时放行）
+        state
+            .inner()
+            .policy
+            .enforce_relay(if url.trim().is_empty() {
+                None
+            } else {
+                Some(url.trim())
+            })
+            .map_err(|e| e.to_string())?;
         let db = state.inner().db().map_err(|e| e.to_string())?;
         db.execute(
             "INSERT INTO settings (key, value) VALUES ('relay_url', ?1)
@@ -1381,6 +1471,32 @@ pub mod app_lib {
             |r| r.get::<_, String>(0),
         )
         .map_err(|_| String::new())
+    }
+
+    /// 当前生效的企业策略（只读展示；无旁路开关）。
+    #[tauri::command]
+    fn get_policy(state: tauri::State<'_, Arc<AppState>>) -> serde_json::Value {
+        let p = state.inner().policy.current();
+        serde_json::json!({
+            "managed": state.inner().policy.is_managed(),
+            "last_refresh": state.inner().policy.last_refresh(),
+            "policy": serde_json::to_value(&p).unwrap_or_default(),
+        })
+    }
+
+    /// 从控制面刷新企业策略（设备 token 仅经内存传递，不落库不打日志）。
+    #[tauri::command]
+    async fn refresh_policy(
+        state: tauri::State<'_, Arc<AppState>>,
+        base_url: String,
+        device_token: String,
+    ) -> Result<serde_json::Value, String> {
+        let manager = state.inner().policy.clone();
+        let p = manager
+            .refresh(&base_url, &device_token)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::to_value(&p).unwrap_or_default())
     }
 
     /// 聚合读取设置（UI 初始化）。

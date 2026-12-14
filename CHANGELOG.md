@@ -1,5 +1,12 @@
 # 变更日志
 
+## Android 分组同步与文档刷新（2026-12-14，commits cc83e7c → 34f7cb4）
+
+- **Android 分组同步**：FFI `FfiPolicyManager::sync_groups`/`group_names`（`refresh` 后自动同步，
+  失败保留旧值）；设置页展示「所属分组」
+- **文档**：路线图进度状态刷新（CI 全绿、V2.0 客户端闭环）；验收清单增补
+  （三平台构建 ✅、测试 87/87、CLI↔CLI 同机端到端证据；剩余门槛收敛为实机项）
+
 ## 设备组同步（2026-12-14，commits a56d4e7 → 1dd5276）
 
 - **服务端**：`GET /v1/groups/effective`（设备 token，只返回本设备所属分组；仅审批设备可用）

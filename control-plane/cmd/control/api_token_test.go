@@ -23,6 +23,7 @@ func newTokenTestMux(t *testing.T) http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("POST /v1/orgs", s.createOrg)
 	m.HandleFunc("POST /v1/devices", s.registerDevice)
+	m.HandleFunc("POST /v1/devices/{id}/approve", s.deviceAction("approve"))
 	m.HandleFunc("GET /v1/devices", s.listDevices)
 	m.HandleFunc("PUT /v1/orgs/{id}/policy", s.updatePolicy)
 	m.HandleFunc("GET /v1/orgs/{id}/audit", s.listAudit)

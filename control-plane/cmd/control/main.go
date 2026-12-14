@@ -8,13 +8,18 @@
 package main
 
 import (
+	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"sync"
@@ -28,6 +33,9 @@ type Org struct {
 	Name       string `json:"name"`
 	AdminToken string `json:"-"` // 管理员令牌（不序列化到导出）
 	CreatedAt  string `json:"created_at"`
+	// Webhook（V2.0 告警/集成）：审计事件推送地址与 HMAC 密钥（密钥不序列化）
+	WebhookURL    string `json:"webhook_url,omitempty"`
+	WebhookSecret string `json:"-"`
 }
 
 type Device struct {
@@ -350,6 +358,7 @@ func (s *server) reportAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	now := now()
 	saved := 0
+	added := make([]*AuditEvent, 0, len(body.Events))
 	for _, raw := range body.Events {
 		if !validDirections[raw.Direction] || !validResults[raw.Result] || !validConns[raw.Connection] {
 			s.err(w, http.StatusBadRequest, "invalid enum field (direction/result/connection)")
@@ -360,7 +369,7 @@ func (s *server) reportAudit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// 归属与身份以服务端为准：org 取自上报设备，actor 必须与上报设备一致
-		s.db.Audit = append(s.db.Audit, &AuditEvent{
+		event := &AuditEvent{
 			ID:          randToken()[:12],
 			OrgID:       dev.OrgID,
 			ActorDevice: dev.ID,
@@ -372,7 +381,9 @@ func (s *server) reportAudit(w http.ResponseWriter, r *http.Request) {
 			Connection:  raw.Connection,
 			OccurredAt:  truncate(raw.OccurredAt, 40),
 			ReceivedAt:  now,
-		})
+		}
+		s.db.Audit = append(s.db.Audit, event)
+		added = append(added, event)
 		saved++
 	}
 	// PoC 保留上限：超出时丢弃最旧（正式实现按期限与组织策略清理）
@@ -380,6 +391,10 @@ func (s *server) reportAudit(w http.ResponseWriter, r *http.Request) {
 		s.db.Audit = s.db.Audit[len(s.db.Audit)-auditRetentionTrunc:]
 	}
 	_ = s.db.save()
+	// Webhook 推送（异步；未配置则跳过）
+	if org, ok := s.db.Orgs[dev.OrgID]; ok {
+		dispatchWebhook(org.WebhookURL, org.WebhookSecret, org.ID, added)
+	}
 	s.writeJSON(w, http.StatusAccepted, map[string]any{"saved": saved})
 }
 
@@ -658,6 +673,78 @@ func (s *server) exportAudit(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// 配置 Webhook（管理员）：url 必填（http/https）；secret 可指定，缺省生成随机值。
+// PUT /v1/orgs/{id}/webhook {"url":"https://hooks.example.com/transora","secret":"..."}
+func (s *server) updateWebhook(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		URL    string `json:"url"`
+		Secret string `json:"secret"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		s.err(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	u, err := url.Parse(body.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		s.err(w, http.StatusBadRequest, "url must be http(s)")
+		return
+	}
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	org, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	org.WebhookURL = body.URL
+	if body.Secret != "" {
+		org.WebhookSecret = body.Secret
+	} else if org.WebhookSecret == "" {
+		org.WebhookSecret = randToken()
+	}
+	_ = s.db.save()
+	// 不回显密钥（避免经接口泄露）；PoC 密钥不持久化（重启后需重新配置）
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"webhook_url": org.WebhookURL, "secret_set": org.WebhookSecret != "",
+	})
+}
+
+// dispatchWebhook：向配置的 Webhook 投递审计事件（异步、5s 超时、PoC 不重试）。
+// 签名：X-Transora-Signature: sha256=HMAC-SHA256(secret, "timestamp.body")；
+// 接收方应校验时间戳窗口（防重放）与签名。
+func dispatchWebhook(webhookURL, webhookSecret, orgID string, events []*AuditEvent) {
+	if webhookURL == "" || webhookSecret == "" || len(events) == 0 {
+		return
+	}
+	body, err := json.Marshal(map[string]any{"org_id": orgID, "events": events})
+	if err != nil {
+		return
+	}
+	go func() {
+		ts := strconv.FormatInt(time.Now().Unix(), 10)
+		mac := hmac.New(sha256.New, []byte(webhookSecret))
+		mac.Write([]byte(ts + "."))
+		mac.Write(body)
+		sig := hex.EncodeToString(mac.Sum(nil))
+		req, err := http.NewRequest(http.MethodPost, webhookURL, bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Transora-Timestamp", ts)
+		req.Header.Set("X-Transora-Signature", "sha256="+sig)
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Printf("webhook 投递失败（PoC 不重试）: %v", err)
+			return
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			log.Printf("webhook 返回非 2xx: %d", resp.StatusCode)
+		}
+	}()
+}
+
 // 单行字段截断（防超长输入撑大存储）。
 func truncate(s string, n int) string {
 	if len(s) <= n {
@@ -685,6 +772,7 @@ func main() {
 	mux.HandleFunc("POST /v1/devices/{id}/revoke", s.deviceAction("revoke"))
 	mux.HandleFunc("GET /v1/policies/effective", s.effectivePolicy)
 	mux.HandleFunc("PUT /v1/orgs/{id}/policy", s.updatePolicy)
+	mux.HandleFunc("PUT /v1/orgs/{id}/webhook", s.updateWebhook)
 	mux.HandleFunc("POST /v1/audit", s.reportAudit)
 	mux.HandleFunc("GET /v1/orgs/{id}/audit", s.listAudit)
 	mux.HandleFunc("GET /v1/orgs/{id}/audit/export", s.exportAudit)

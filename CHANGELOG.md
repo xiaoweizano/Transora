@@ -1,5 +1,15 @@
 # 变更日志
 
+## 作用域策略合并（2026-12-14，commits 6233db1 → 7f3c1f2）
+
+- **org→group→device 三级覆盖**：`effectivePolicy` 按设计稿 §4 优先级合并，响应带
+  `effective_scope`（org|group|device，客户端向前兼容忽略未知字段）
+- **组/设备级策略接口**：`PUT/DELETE /v1/orgs/{id}/groups/{gid}/policy`、
+  `PUT/DELETE /v1/orgs/{id}/devices/{device_id}/policy`（管理员鉴权、字段校验、版本按作用域递增、
+  管理操作入审计）
+- 多组归属取组 ID 字典序最小者的策略（确定性；正式实现按组优先级字段）
+- 测试：三级生效/清除回退/多组确定性
+
 ## 控制面加固批次（2026-12-14，commits d9c3019 → Webhook）
 
 - **限流（d9c3019）**：写操作按 Bearer token 维度固定窗口限流（默认 120 次/分钟），

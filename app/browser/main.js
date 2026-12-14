@@ -24,6 +24,66 @@ const saveModeEl = document.getElementById("save-mode");
 let session = null; // wasm BrowserSession
 let mod = null; // wasm 模块
 let dirHandle = null; // File System Access API 保存目录（可选）
+// 企业策略（V2.0，浏览器侧）：可选拉取；未纳管放行
+let policy = null; // {managed, max_file_bytes, max_files_per_task, ...}
+let policyBase = "";
+let policyToken = "";
+
+/** 校验一次上传是否符合企业策略；返回拒绝原因，空字符串=允许。 */
+function policyCheckUpload(file) {
+  if (!policy || !policy.managed) return "";
+  const maxBytes = Number(policy.max_file_bytes ?? 0);
+  if (maxBytes > 0 && file.size > maxBytes) {
+    return `企业策略限制：文件 ${file.name} 超过单文件上限 ${fmtSize(maxBytes)}`;
+  }
+  return "";
+}
+
+function policyCheckCount(count) {
+  if (!policy || !policy.managed) return "";
+  const maxCount = Number(policy.max_files_per_task ?? 0);
+  if (maxCount > 0 && count > maxCount) {
+    return `企业策略限制：文件数 ${count} 超过上限 ${maxCount}`;
+  }
+  return "";
+}
+
+function fmtSize(n) {
+  if (n >= 1 << 30) return `${(n / (1 << 30)).toFixed(1)} GiB`;
+  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MiB`;
+  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(1)} KiB`;
+  return `${n} B`;
+}
+
+/** 从控制面拉取企业策略（成功→本浏览器纳入管理；失败保留本地缓存）。 */
+async function fetchPolicy(base, token) {
+  const url = `${base.replace(/\/+$/, "")}/v1/policies/effective`;
+  const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const p = await resp.json();
+  policy = { managed: true, ...p };
+  try {
+    localStorage.setItem("transora.policy", JSON.stringify({ base, policy }));
+  } catch {
+    /* 忽略存储失败 */
+  }
+  return policy;
+}
+
+/** 加载本地策略缓存（离线可用）。 */
+function loadCachedPolicy() {
+  try {
+    const raw = localStorage.getItem("transora.policy");
+    if (!raw) return;
+    const saved = JSON.parse(raw);
+    if (saved && saved.policy) {
+      policy = saved.policy;
+      if (saved.base) policyBase = saved.base;
+    }
+  } catch {
+    /* 忽略损坏缓存 */
+  }
+}
 
 function setStatus(text, cls = "muted") {
   statusEl.textContent = text;
@@ -119,6 +179,9 @@ function createFileSaver(name) {
 
 async function main() {
   renderCaps();
+  loadCachedPolicy();
+  if (policyBase) policyBaseEl.value = policyBase;
+  renderPolicyStatus();
   const invite = parseInvite();
   if (!invite) {
     setStatus("缺少邀请参数。请在桌面端生成邀请链接后打开。", "err");
@@ -209,10 +272,24 @@ async function main() {
 // ── 上传（分块读取 + 增量摘要，两遍扫描：先算 hash，再发送） ──
 fileInput.addEventListener("change", async () => {
   if (!session) return;
+  // 企业策略：任务级文件数上限（未纳管放行）
+  const countReason = policyCheckCount(fileInput.files.length);
+  if (countReason) {
+    sendList.insertAdjacentHTML("beforeend", `<li class="err">${countReason}</li>`);
+    fileInput.value = "";
+    return;
+  }
   for (const file of fileInput.files) {
     const li = document.createElement("li");
     li.textContent = `${file.name} — 发送中…`;
     sendList.appendChild(li);
+    // 企业策略：单文件大小上限（未纳管放行）
+    const reason = policyCheckUpload(file);
+    if (reason) {
+      li.textContent = `${file.name} — 已拒绝：${reason}`;
+      li.className = "err";
+      continue;
+    }
     try {
       const hasher = new mod.JsSha256();
       for (let off = 0; off < file.size; off += CHUNK_SIZE) {
@@ -234,6 +311,42 @@ fileInput.addEventListener("change", async () => {
     }
   }
   fileInput.value = "";
+});
+
+// ── 企业策略 UI（可选拉取；未纳管不限制） ──
+const policyStatusEl = document.getElementById("policy-status");
+const policyBaseEl = document.getElementById("policy-base");
+const policyTokenEl = document.getElementById("policy-token");
+
+function renderPolicyStatus() {
+  if (!policy || !policy.managed) {
+    policyStatusEl.textContent = "未纳管（不受企业策略限制）";
+    policyStatusEl.className = "muted";
+    return;
+  }
+  policyStatusEl.textContent =
+    `已纳管 · 单文件 ≤ ${fmtSize(Number(policy.max_file_bytes ?? 0))}` +
+    ` · 文件数 ≤ ${policy.max_files_per_task ?? "-"}` +
+    (policy.relay_allowed === false ? " · Relay 禁止" : "");
+  policyStatusEl.className = "ok";
+}
+
+document.getElementById("policy-fetch").addEventListener("click", async () => {
+  const base = policyBaseEl.value.trim();
+  const token = policyTokenEl.value.trim();
+  if (!base || !token) {
+    policyStatusEl.textContent = "请填写控制面地址与设备 token";
+    policyStatusEl.className = "err";
+    return;
+  }
+  try {
+    await fetchPolicy(base, token);
+    policyTokenEl.value = ""; // token 用后即弃
+    renderPolicyStatus();
+  } catch (e) {
+    policyStatusEl.textContent = `拉取失败（保留上次策略）：${e}`;
+    policyStatusEl.className = "err";
+  }
 });
 
 main();

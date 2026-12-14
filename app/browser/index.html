@@ -35,6 +35,20 @@
         <ul id="recv-list"></ul>
       </section>
 
+      <section class="card" id="policy-card">
+        <h2>企业策略（可选）</h2>
+        <p class="muted">
+          从企业控制面拉取策略后，本页面的上传会按策略限制执行（文件数/单文件大小）。
+          未拉取时不限制。
+        </p>
+        <p id="policy-status" class="muted">未纳管</p>
+        <div class="policy-form">
+          <input id="policy-base" placeholder="控制面地址（如 http://control.example.com:8800）" />
+          <input id="policy-token" type="password" placeholder="设备 token（仅本次请求使用）" />
+          <button id="policy-fetch" type="button">拉取策略</button>
+        </div>
+      </section>
+
       <section class="card" id="caps-card">
         <h2>浏览器能力检测</h2>
         <ul id="caps" class="muted"></ul>

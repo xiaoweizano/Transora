@@ -23,6 +23,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -62,6 +63,29 @@ type Policy struct {
 	AllowedPlatforms []string `json:"allowed_platforms"`
 }
 
+// APIToken：管理员/集成用的长期令牌（V2.0 开发者生态）。
+// 安全（设计稿 §5）：仅存 SHA-256 哈希（不落明文）；前缀 ph_；scope 最小化；可过期/撤销。
+type APIToken struct {
+	ID        string   `json:"id"`
+	OrgID     string   `json:"org_id"`
+	Name      string   `json:"name"`
+	Hash      string   `json:"-"` // sha256 hex（明文只在创建响应出现一次）
+	Scopes    []string `json:"scopes"`
+	CreatedAt string   `json:"created_at"`
+	ExpiresAt string   `json:"expires_at,omitempty"` // RFC3339；空 = 不过期
+	Revoked   bool     `json:"revoked"`
+	LastUsed  string   `json:"last_used,omitempty"`
+}
+
+// 可用 scope（最小化；未知 scope 拒绝创建）。
+var validScopes = map[string]bool{
+	"devices:read": true, "devices:write": true,
+	"policies:read": true, "policies:write": true,
+	"groups:read": true, "groups:write": true,
+	"audit:read": true, "audit:export": true,
+	"webhook:write": true,
+}
+
 type DB struct {
 	mu       sync.Mutex
 	path     string
@@ -69,10 +93,11 @@ type DB struct {
 	Devices  map[string]*Device `json:"devices"`
 	Policies map[string]*Policy `json:"policies"` // org_id → 组织级策略
 	// 作用域策略覆盖（V2.0：服务端按 org → group → device 优先级合并）
-	GroupPolicies  map[string]*Policy `json:"group_policies"`  // group_id → 组级策略
-	DevicePolicies map[string]*Policy `json:"device_policies"` // device_id → 设备级策略
-	Groups         map[string]*Group  `json:"groups"`
-	Audit          []*AuditEvent      `json:"audit"` // 最小元数据审计事件（追加写）
+	GroupPolicies  map[string]*Policy   `json:"group_policies"`  // group_id → 组级策略
+	DevicePolicies map[string]*Policy   `json:"device_policies"` // device_id → 设备级策略
+	Groups         map[string]*Group    `json:"groups"`
+	APITokens      map[string]*APIToken `json:"api_tokens"` // id → token（哈希存储）
+	Audit          []*AuditEvent        `json:"audit"`      // 最小元数据审计事件（追加写）
 }
 
 // Group：组织内设备分组（V2.0 团队协作）。
@@ -117,7 +142,7 @@ const (
 )
 
 func loadDB(path string) (*DB, error) {
-	db := &DB{path: path, Orgs: map[string]*Org{}, Devices: map[string]*Device{}, Policies: map[string]*Policy{}, Groups: map[string]*Group{}, GroupPolicies: map[string]*Policy{}, DevicePolicies: map[string]*Policy{}}
+	db := &DB{path: path, Orgs: map[string]*Org{}, Devices: map[string]*Device{}, Policies: map[string]*Policy{}, Groups: map[string]*Group{}, GroupPolicies: map[string]*Policy{}, DevicePolicies: map[string]*Policy{}, APITokens: map[string]*APIToken{}}
 	if b, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(b, db); err != nil {
 			return nil, err
@@ -140,6 +165,9 @@ func loadDB(path string) (*DB, error) {
 	}
 	if db.DevicePolicies == nil {
 		db.DevicePolicies = map[string]*Policy{}
+	}
+	if db.APITokens == nil {
+		db.APITokens = map[string]*APIToken{}
 	}
 	return db, nil
 }
@@ -237,8 +265,7 @@ func (s *server) registerDevice(w http.ResponseWriter, r *http.Request) {
 		s.err(w, http.StatusNotFound, "org not found")
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+org.AdminToken {
-		s.err(w, http.StatusForbidden, "admin token invalid")
+	if !s.authorize(w, r, org, "devices:write") {
 		return
 	}
 	if body.DeviceID == "" || body.DisplayName == "" {
@@ -274,8 +301,11 @@ func (s *server) deviceAction(action string) http.HandlerFunc {
 			return
 		}
 		org, ok := s.db.Orgs[dev.OrgID]
-		if !ok || r.Header.Get("Authorization") != "Bearer "+org.AdminToken {
-			s.err(w, http.StatusForbidden, "admin token invalid")
+		if !ok {
+			s.err(w, http.StatusNotFound, "org not found")
+			return
+		}
+		if !s.authorize(w, r, org, "devices:write") {
 			return
 		}
 		switch action {
@@ -386,8 +416,7 @@ func (s *server) listDevices(w http.ResponseWriter, r *http.Request) {
 		s.err(w, http.StatusNotFound, "org not found")
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+org.AdminToken {
-		s.err(w, http.StatusForbidden, "admin token invalid")
+	if !s.authorize(w, r, org, "devices:read") {
 		return
 	}
 	all := []*Device{}
@@ -507,8 +536,7 @@ func (s *server) listAudit(w http.ResponseWriter, r *http.Request) {
 		s.err(w, http.StatusNotFound, "org not found")
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+org.AdminToken {
-		s.err(w, http.StatusForbidden, "admin token invalid")
+	if !s.authorize(w, r, org, "audit:read") {
 		return
 	}
 	q := r.URL.Query()
@@ -558,8 +586,7 @@ func (s *server) updatePolicy(w http.ResponseWriter, r *http.Request) {
 		s.err(w, http.StatusNotFound, "org not found")
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+org.AdminToken {
-		s.err(w, http.StatusForbidden, "admin token invalid")
+	if !s.authorize(w, r, org, "policies:write") {
 		return
 	}
 	prev := s.db.Policies[orgID]
@@ -602,20 +629,6 @@ func validatePolicy(p *Policy) string {
 
 // ── 设备组（V2.0 团队协作，PoC：组织结构 + 成员管理） ──
 
-// requireAdmin 校验路径参数 org_id 的管理员 token。返回 org 或已写出错误。
-func (s *server) requireAdmin(w http.ResponseWriter, r *http.Request) (*Org, bool) {
-	org, ok := s.db.Orgs[r.PathValue("id")]
-	if !ok {
-		s.err(w, http.StatusNotFound, "org not found")
-		return nil, false
-	}
-	if r.Header.Get("Authorization") != "Bearer "+org.AdminToken {
-		s.err(w, http.StatusForbidden, "admin token invalid")
-		return nil, false
-	}
-	return org, true
-}
-
 // 创建分组（管理员）。
 // POST /v1/orgs/{id}/groups {"name":"研发部"}
 func (s *server) createGroup(w http.ResponseWriter, r *http.Request) {
@@ -628,7 +641,7 @@ func (s *server) createGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	s.db.mu.Lock()
 	defer s.db.mu.Unlock()
-	org, ok := s.requireAdmin(w, r)
+	org, ok := s.requireAdmin(w, r, "groups:write")
 	if !ok {
 		return
 	}
@@ -652,7 +665,7 @@ func (s *server) createGroup(w http.ResponseWriter, r *http.Request) {
 func (s *server) listGroups(w http.ResponseWriter, r *http.Request) {
 	s.db.mu.Lock()
 	defer s.db.mu.Unlock()
-	org, ok := s.requireAdmin(w, r)
+	org, ok := s.requireAdmin(w, r, "groups:read")
 	if !ok {
 		return
 	}
@@ -672,7 +685,7 @@ func (s *server) listGroups(w http.ResponseWriter, r *http.Request) {
 func (s *server) groupActions(w http.ResponseWriter, r *http.Request) {
 	s.db.mu.Lock()
 	defer s.db.mu.Unlock()
-	org, ok := s.requireAdmin(w, r)
+	org, ok := s.requireAdmin(w, r, "groups:write")
 	if !ok {
 		return
 	}
@@ -734,8 +747,7 @@ func (s *server) exportAudit(w http.ResponseWriter, r *http.Request) {
 		s.err(w, http.StatusNotFound, "org not found")
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+org.AdminToken {
-		s.err(w, http.StatusForbidden, "admin token invalid")
+	if !s.authorize(w, r, org, "audit:export") {
 		return
 	}
 	since := r.URL.Query().Get("since")
@@ -789,7 +801,7 @@ func (s *server) updateWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	s.db.mu.Lock()
 	defer s.db.mu.Unlock()
-	org, ok := s.requireAdmin(w, r)
+	org, ok := s.requireAdmin(w, r, "webhook:write")
 	if !ok {
 		return
 	}
@@ -864,7 +876,7 @@ func (s *server) scopePolicy(scope string) http.HandlerFunc {
 		}
 		s.db.mu.Lock()
 		defer s.db.mu.Unlock()
-		org, ok := s.requireAdmin(w, r)
+		org, ok := s.requireAdmin(w, r, "policies:write")
 		if !ok {
 			return
 		}
@@ -919,6 +931,147 @@ func (s *server) scopePolicy(scope string) http.HandlerFunc {
 	}
 }
 
+// ── API Token（V2.0 开发者生态）：仅存哈希、scope 最小化、可过期/撤销 ──
+
+// authorize：管理员 token 或具备 scope 的 API token 双轨鉴权。
+// API token 识别 `Bearer ph_...` 前缀，SHA-256 哈希比对；检查撤销/过期/scope。
+// 失败时已写出 403；成功时 API token 会刷新 LastUsed。
+func (s *server) authorize(w http.ResponseWriter, r *http.Request, org *Org, scope string) bool {
+	auth := r.Header.Get("Authorization")
+	if auth == "Bearer "+org.AdminToken {
+		return true
+	}
+	if strings.HasPrefix(auth, "Bearer ph_") {
+		plaintext := strings.TrimPrefix(auth, "Bearer ")
+		sum := sha256.Sum256([]byte(plaintext))
+		hash := hex.EncodeToString(sum[:])
+		for _, t := range s.db.APITokens {
+			if t.OrgID != org.ID || t.Hash != hash {
+				continue
+			}
+			if t.Revoked {
+				s.err(w, http.StatusForbidden, "token revoked")
+				return false
+			}
+			if t.ExpiresAt != "" && t.ExpiresAt < now() {
+				s.err(w, http.StatusForbidden, "token expired")
+				return false
+			}
+			if !scopeAllowed(t.Scopes, scope) {
+				s.err(w, http.StatusForbidden, "token missing scope: "+scope)
+				return false
+			}
+			t.LastUsed = now()
+			_ = s.db.save()
+			return true
+		}
+	}
+	s.err(w, http.StatusForbidden, "admin token invalid")
+	return false
+}
+
+func scopeAllowed(scopes []string, need string) bool {
+	for _, s := range scopes {
+		if s == need {
+			return true
+		}
+	}
+	return false
+}
+
+// requireAdmin：管理员或具备 scope 的 API token（org 取路径参数 {id}）。
+func (s *server) requireAdmin(w http.ResponseWriter, r *http.Request, scope string) (*Org, bool) {
+	org, ok := s.db.Orgs[r.PathValue("id")]
+	if !ok {
+		s.err(w, http.StatusNotFound, "org not found")
+		return nil, false
+	}
+	if !s.authorize(w, r, org, scope) {
+		return nil, false
+	}
+	return org, true
+}
+
+// 创建 API token（管理员）。明文只在创建响应出现一次。
+// POST /v1/orgs/{id}/tokens {"name":"CI","scopes":["devices:read"],"expires_at":"2027-12-31T00:00:00Z"}
+func (s *server) createAPIToken(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name      string   `json:"name"`
+		Scopes    []string `json:"scopes"`
+		ExpiresAt string   `json:"expires_at"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name == "" {
+		s.err(w, http.StatusBadRequest, "name required")
+		return
+	}
+	if len(body.Scopes) == 0 {
+		s.err(w, http.StatusBadRequest, "at least one scope required")
+		return
+	}
+	for _, sc := range body.Scopes {
+		if !validScopes[sc] {
+			s.err(w, http.StatusBadRequest, "unknown scope: "+sc)
+			return
+		}
+	}
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	org, ok := s.requireAdmin(w, r, "tokens:write")
+	if !ok {
+		return
+	}
+	plaintext := "ph_" + randToken() + randToken()
+	sum := sha256.Sum256([]byte(plaintext))
+	t := &APIToken{
+		ID: randToken()[:10], OrgID: org.ID, Name: body.Name,
+		Hash:      hex.EncodeToString(sum[:]),
+		Scopes:    append([]string{}, body.Scopes...),
+		CreatedAt: now(), ExpiresAt: body.ExpiresAt,
+	}
+	s.db.APITokens[t.ID] = t
+	_ = s.db.save()
+	s.writeJSON(w, http.StatusCreated, map[string]any{
+		"id": t.ID, "token": plaintext, "scopes": t.Scopes, "expires_at": t.ExpiresAt,
+	})
+}
+
+// 列出 API token 元数据（管理员；不含哈希/明文）。
+// GET /v1/orgs/{id}/tokens
+func (s *server) listAPITokens(w http.ResponseWriter, r *http.Request) {
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	org, ok := s.requireAdmin(w, r, "tokens:read")
+	if !ok {
+		return
+	}
+	out := []*APIToken{}
+	for _, t := range s.db.APITokens {
+		if t.OrgID == org.ID {
+			out = append(out, t)
+		}
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+// 撤销 API token（管理员；幂等）。
+// POST /v1/orgs/{id}/tokens/{tid}/revoke
+func (s *server) revokeAPIToken(w http.ResponseWriter, r *http.Request) {
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	org, ok := s.requireAdmin(w, r, "tokens:write")
+	if !ok {
+		return
+	}
+	t, ok := s.db.APITokens[r.PathValue("tid")]
+	if !ok || t.OrgID != org.ID {
+		s.err(w, http.StatusNotFound, "token not found")
+		return
+	}
+	t.Revoked = true
+	_ = s.db.save()
+	s.writeJSON(w, http.StatusOK, map[string]any{"id": t.ID, "revoked": true})
+}
+
 // 单行字段截断（防超长输入撑大存储）。
 func truncate(s string, n int) string {
 	if len(s) <= n {
@@ -959,6 +1112,9 @@ func main() {
 	mux.HandleFunc("POST /v1/orgs/{id}/groups/{gid}/devices", s.groupActions)
 	mux.HandleFunc("DELETE /v1/orgs/{id}/groups/{gid}/devices/{device_id}", s.groupActions)
 	mux.HandleFunc("DELETE /v1/orgs/{id}/groups/{gid}", s.groupActions)
+	mux.HandleFunc("POST /v1/orgs/{id}/tokens", s.createAPIToken)
+	mux.HandleFunc("GET /v1/orgs/{id}/tokens", s.listAPITokens)
+	mux.HandleFunc("POST /v1/orgs/{id}/tokens/{tid}/revoke", s.revokeAPIToken)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})

@@ -9,7 +9,7 @@ import (
 // 设备视角分组查询：只返回本设备所属、仅审批设备可用。
 
 func TestEffectiveGroups(t *testing.T) {
-	mux := newGroupTestMux(t)
+	_, mux := newGroupTestMux(t)
 	orgID, adminToken, _, deviceToken := setupOrgWithDevice(t, mux)
 	// 建组并加入 dev-a
 	w := doJSON(t, mux, "POST", "/v1/orgs/"+orgID+"/groups", adminToken, map[string]string{"name": "研发部"})

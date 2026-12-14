@@ -1,5 +1,12 @@
 # 变更日志
 
+## 设备组同步（2026-12-14，commits a56d4e7 → 1dd5276）
+
+- **服务端**：`GET /v1/groups/effective`（设备 token，只返回本设备所属分组；仅审批设备可用）
+- **桌面端**：`fetch_device_groups` 命令（复用已存控制面凭证），策略拉取后自动同步分组；
+  策略面板展示「所属分组」；同步失败保留旧值、不影响策略生效
+- 测试：设备视角查询、无 token 401、未审批 403
+
 ## API Token 与分页（2026-12-14，commits bbb0675 → 00cbd1f）
 
 - **设备列表分页（bbb0675）**：`GET /v1/devices` 确定性排序（设备 ID）+ `limit/offset/total`，

@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -66,9 +67,12 @@ type DB struct {
 	path     string
 	Orgs     map[string]*Org    `json:"orgs"`
 	Devices  map[string]*Device `json:"devices"`
-	Policies map[string]*Policy `json:"policies"` // org_id → policy
-	Groups   map[string]*Group  `json:"groups"`   // group_id → group
-	Audit    []*AuditEvent      `json:"audit"`    // 最小元数据审计事件（追加写）
+	Policies map[string]*Policy `json:"policies"` // org_id → 组织级策略
+	// 作用域策略覆盖（V2.0：服务端按 org → group → device 优先级合并）
+	GroupPolicies  map[string]*Policy `json:"group_policies"`  // group_id → 组级策略
+	DevicePolicies map[string]*Policy `json:"device_policies"` // device_id → 设备级策略
+	Groups         map[string]*Group  `json:"groups"`
+	Audit          []*AuditEvent      `json:"audit"` // 最小元数据审计事件（追加写）
 }
 
 // Group：组织内设备分组（V2.0 团队协作）。
@@ -113,7 +117,7 @@ const (
 )
 
 func loadDB(path string) (*DB, error) {
-	db := &DB{path: path, Orgs: map[string]*Org{}, Devices: map[string]*Device{}, Policies: map[string]*Policy{}, Groups: map[string]*Group{}}
+	db := &DB{path: path, Orgs: map[string]*Org{}, Devices: map[string]*Device{}, Policies: map[string]*Policy{}, Groups: map[string]*Group{}, GroupPolicies: map[string]*Policy{}, DevicePolicies: map[string]*Policy{}}
 	if b, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(b, db); err != nil {
 			return nil, err
@@ -130,6 +134,12 @@ func loadDB(path string) (*DB, error) {
 	}
 	if db.Groups == nil {
 		db.Groups = map[string]*Group{}
+	}
+	if db.GroupPolicies == nil {
+		db.GroupPolicies = map[string]*Policy{}
+	}
+	if db.DevicePolicies == nil {
+		db.DevicePolicies = map[string]*Policy{}
 	}
 	return db, nil
 }
@@ -301,11 +311,65 @@ func (s *server) effectivePolicy(w http.ResponseWriter, r *http.Request) {
 			}
 			dev.LastSeenAt = now()
 			_ = s.db.save()
-			s.writeJSON(w, http.StatusOK, s.db.Policies[dev.OrgID])
+			effective, scope := s.effectivePolicyFor(dev)
+			// 生效策略 + 来源作用域（客户端忽略未知字段，向前兼容）
+			s.writeJSON(w, http.StatusOK, map[string]any{
+				"version": effective.Version, "org_id": effective.OrgID,
+				"relay_allowed": effective.RelayAllowed, "relay_urls": effective.RelayURLs,
+				"external_devices":   effective.ExternalDevices,
+				"max_file_bytes":     effective.MaxFileBytes,
+				"max_files_per_task": effective.MaxFilesPerTask,
+				"allowed_platforms":  effective.AllowedPlatforms,
+				"effective_scope":    scope,
+			})
 			return
 		}
 	}
 	s.err(w, http.StatusUnauthorized, "unknown device token")
+}
+
+// effectivePolicyFor：org → group → device 逐级覆盖（整策略替换，级别高者优先）。
+// 设备属于多个组时取组 ID 字典序最小者的策略（确定性；正式实现按组优先级字段）。
+// 返回 (生效策略, 来源作用域 org|group|device)。
+func (s *server) effectivePolicyFor(dev *Device) (*Policy, string) {
+	effective, scope := s.db.Policies[dev.OrgID], "org"
+	if effective == nil {
+		effective = &Policy{OrgID: dev.OrgID}
+	}
+	// 组级（多组取字典序最小）
+	var groupPolicy *Policy
+	for _, gid := range s.groupsOf(dev.ID) {
+		if p, ok := s.db.GroupPolicies[gid]; ok {
+			if groupPolicy == nil || gid < groupPolicy.OrgID {
+				groupPolicy = p
+			}
+		}
+	}
+	if groupPolicy != nil {
+		effective, scope = groupPolicy, "group"
+	}
+	// 设备级最高
+	if p, ok := s.db.DevicePolicies[dev.ID]; ok {
+		effective, scope = p, "device"
+	}
+	out := *effective
+	out.OrgID = dev.OrgID
+	return &out, scope
+}
+
+// groupsOf：设备所属分组 ID（升序）。
+func (s *server) groupsOf(deviceID string) []string {
+	ids := []string{}
+	for gid, g := range s.db.Groups {
+		for _, d := range g.DeviceIDs {
+			if d == deviceID {
+				ids = append(ids, gid)
+				break
+			}
+		}
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // 设备列表（管理员）
@@ -745,6 +809,82 @@ func dispatchWebhook(webhookURL, webhookSecret, orgID string, events []*AuditEve
 	}()
 }
 
+// 作用域策略设置（管理员）：PUT 设置覆盖，DELETE 清除回退上级。
+// PUT/DELETE /v1/orgs/{id}/groups/{gid}/policy
+// PUT/DELETE /v1/orgs/{id}/devices/{device_id}/policy
+// 生效优先级：device > group > org（设计稿 §4）。
+func (s *server) scopePolicy(scope string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var p *Policy
+		if r.Method == http.MethodPut {
+			p = &Policy{}
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+			if err := json.NewDecoder(r.Body).Decode(p); err != nil {
+				s.err(w, http.StatusBadRequest, "invalid body")
+				return
+			}
+			if msg := validatePolicy(p); msg != "" {
+				s.err(w, http.StatusBadRequest, msg)
+				return
+			}
+		}
+		s.db.mu.Lock()
+		defer s.db.mu.Unlock()
+		org, ok := s.requireAdmin(w, r)
+		if !ok {
+			return
+		}
+		var key string
+		switch scope {
+		case "group":
+			gid := r.PathValue("gid")
+			g, ok := s.db.Groups[gid]
+			if !ok || g.OrgID != org.ID {
+				s.err(w, http.StatusNotFound, "group not found")
+				return
+			}
+			key = gid
+		default: // device
+			key = r.PathValue("device_id")
+			dev, ok := s.db.Devices[key]
+			if !ok || dev.OrgID != org.ID {
+				s.err(w, http.StatusNotFound, "device not found")
+				return
+			}
+		}
+		store := s.db.DevicePolicies
+		if scope == "group" {
+			store = s.db.GroupPolicies
+		}
+		if p == nil { // DELETE：清除覆盖
+			delete(store, key)
+			_ = s.db.save()
+			s.writeJSON(w, http.StatusOK, map[string]string{"cleared": key})
+			return
+		}
+		// PUT：设置覆盖（版本按该作用域递增；OrgID 字段记录作用域键供合并排序）
+		prev := store[key]
+		if prev != nil {
+			p.Version = prev.Version + 1
+		} else {
+			p.Version = 1
+		}
+		if scope == "group" {
+			p.OrgID = key
+		} else {
+			p.OrgID = org.ID
+		}
+		store[key] = p
+		s.db.Audit = append(s.db.Audit, &AuditEvent{
+			ID: randToken()[:12], OrgID: org.ID, ActorDevice: "admin",
+			PeerDevice: key, Direction: "recv", Result: "ok", Connection: "direct",
+			OccurredAt: now(), ReceivedAt: now(),
+		})
+		_ = s.db.save()
+		s.writeJSON(w, http.StatusOK, p)
+	}
+}
+
 // 单行字段截断（防超长输入撑大存储）。
 func truncate(s string, n int) string {
 	if len(s) <= n {
@@ -772,6 +912,10 @@ func main() {
 	mux.HandleFunc("POST /v1/devices/{id}/revoke", s.deviceAction("revoke"))
 	mux.HandleFunc("GET /v1/policies/effective", s.effectivePolicy)
 	mux.HandleFunc("PUT /v1/orgs/{id}/policy", s.updatePolicy)
+	mux.HandleFunc("PUT /v1/orgs/{id}/groups/{gid}/policy", s.scopePolicy("group"))
+	mux.HandleFunc("DELETE /v1/orgs/{id}/groups/{gid}/policy", s.scopePolicy("group"))
+	mux.HandleFunc("PUT /v1/orgs/{id}/devices/{device_id}/policy", s.scopePolicy("device"))
+	mux.HandleFunc("DELETE /v1/orgs/{id}/devices/{device_id}/policy", s.scopePolicy("device"))
 	mux.HandleFunc("PUT /v1/orgs/{id}/webhook", s.updateWebhook)
 	mux.HandleFunc("POST /v1/audit", s.reportAudit)
 	mux.HandleFunc("GET /v1/orgs/{id}/audit", s.listAudit)

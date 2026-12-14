@@ -821,7 +821,9 @@ impl FfiPolicyManager {
             .await
             .map_err(FfiError::from)?;
         // 同步所属分组（失败不影响策略生效，保留旧值）
-        let _ = self.sync_groups(&base_url, &device_token).await;
+        let _ = self
+            .sync_groups(base_url.clone(), device_token.clone())
+            .await;
         Ok(self.info())
     }
 

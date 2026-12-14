@@ -1637,6 +1637,8 @@ pub mod app_lib {
         serde_json::json!({
             "managed": state.inner().policy.is_managed(),
             "last_refresh": state.inner().policy.last_refresh(),
+            // 生效来源（org|group|device；null = 旧缓存/未知）
+            "scope": state.inner().policy.last_scope(),
             "policy": serde_json::to_value(&p).unwrap_or_default(),
         })
     }

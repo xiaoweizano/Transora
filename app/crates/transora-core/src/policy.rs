@@ -148,26 +148,47 @@ fn policy_err(reason: String) -> TransoraError {
 /// - 无缓存/缓存损坏 → 默认策略（安全默认值：外部设备禁用）；
 /// - **未纳管（从未收到企业策略）时不强制任何限制**，行为与个人版一致——
 ///   默认策略仅作为纳管前的占位（协议层自身上限仍生效）；
-/// - 缓存文件只含策略字段，不含设备 token 等凭证。
+/// - 缓存文件含策略与来源作用域（`{"policy":…, "scope":"org"}`；兼容旧版纯策略格式），
+///   不含设备 token 等凭证。
 pub struct PolicyManager {
     cache_path: PathBuf,
     current: RwLock<OrgPolicy>,
     last_refresh: RwLock<Option<u64>>,
     managed: RwLock<bool>,
+    /// 最近一次拉取的生效来源（org|group|device；None = 未知/旧缓存）。
+    last_scope: RwLock<Option<String>>,
+}
+
+/// 缓存文件格式（v2：包装策略 + 作用域）。
+#[derive(Serialize, Deserialize)]
+struct PolicyCache {
+    policy: OrgPolicy,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 impl PolicyManager {
     /// 从数据目录加载缓存；有有效缓存 → 已纳管；无/损坏 → 默认策略且未纳管。
     pub fn load_or_default(data_dir: &Path) -> Self {
         let cache_path = data_dir.join(POLICY_CACHE_FILE);
-        let cached = std::fs::read(&cache_path)
-            .ok()
-            .and_then(|b| OrgPolicy::from_json(&String::from_utf8_lossy(&b)).ok());
+        let raw = std::fs::read(&cache_path).ok();
+        // v2 包装格式优先；旧版纯策略格式向后兼容
+        let (cached, scope) = raw
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<PolicyCache>(b).ok())
+            .map(|c| (Some(c.policy), c.scope))
+            .unwrap_or_else(|| {
+                let legacy = raw
+                    .as_deref()
+                    .and_then(|b| OrgPolicy::from_json(&String::from_utf8_lossy(b)).ok());
+                (legacy, None)
+            });
         Self {
             managed: RwLock::new(cached.is_some()),
             current: RwLock::new(cached.unwrap_or_default()),
             cache_path,
             last_refresh: RwLock::new(None),
+            last_scope: RwLock::new(scope),
         }
     }
 
@@ -186,13 +207,28 @@ impl PolicyManager {
         *self.last_refresh.read().unwrap()
     }
 
+    /// 生效策略来源（org|group|device；None = 未知）。
+    pub fn last_scope(&self) -> Option<String> {
+        self.last_scope.read().unwrap().clone()
+    }
+
     /// 应用策略并写缓存（refresh 成功路径与测试注入共用；正常 UI 无旁路入口）。
     pub fn apply(&self, policy: OrgPolicy) -> Result<()> {
-        let json = serde_json::to_string(&policy)
+        self.apply_with_scope(policy, None)
+    }
+
+    /// 应用策略（带来源作用域）并写缓存。
+    pub fn apply_with_scope(&self, policy: OrgPolicy, scope: Option<String>) -> Result<()> {
+        let cache = PolicyCache {
+            policy: policy.clone(),
+            scope: scope.clone(),
+        };
+        let json = serde_json::to_string(&cache)
             .map_err(|e| TransoraError::Config(format!("策略序列化失败: {e}")))?;
         std::fs::write(&self.cache_path, json)?;
         *self.current.write().unwrap() = policy;
         *self.managed.write().unwrap() = true;
+        *self.last_scope.write().unwrap() = scope;
         Ok(())
     }
 
@@ -217,8 +253,12 @@ impl PolicyManager {
             .text()
             .await
             .map_err(|e| TransoraError::Config(format!("策略拉取失败: {e}")))?;
+        // 提取来源作用域（旧服务端无此字段 → None）
+        let scope = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["effective_scope"].as_str().map(str::to_string));
         let policy = OrgPolicy::from_json(&body)?;
-        self.apply(policy.clone())?;
+        self.apply_with_scope(policy.clone(), scope)?;
         *self.last_refresh.write().unwrap() = Some(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -371,6 +411,36 @@ mod tests {
     }
 
     #[test]
+    fn manager_scope_capture_and_legacy_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = PolicyManager::load_or_default(dir.path());
+        // apply 带作用域 → 缓存与读取均保留
+        m.apply_with_scope(
+            OrgPolicy {
+                max_files_per_task: 9,
+                ..OrgPolicy::default()
+            },
+            Some("group".into()),
+        )
+        .unwrap();
+        assert_eq!(m.last_scope().as_deref(), Some("group"));
+        let m2 = PolicyManager::load_or_default(dir.path());
+        assert_eq!(m2.last_scope().as_deref(), Some("group"), "scope 持久化");
+        assert_eq!(m2.current().max_files_per_task, 9);
+
+        // 旧版纯策略缓存格式（无包装）→ 向后兼容加载，scope 为 None
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir2.path().join("policy.json"),
+            serde_json::to_string(&OrgPolicy::default()).unwrap(),
+        )
+        .unwrap();
+        let m3 = PolicyManager::load_or_default(dir2.path());
+        assert!(m3.is_managed(), "旧格式缓存仍视为已纳管");
+        assert_eq!(m3.last_scope(), None, "旧格式无作用域");
+    }
+
+    #[test]
     fn enforce_noop_unmanaged_then_active_after_refresh() {
         let dir = tempfile::tempdir().unwrap();
         let m = PolicyManager::load_or_default(dir.path());
@@ -429,11 +499,12 @@ mod tests {
                 .is_err());
             assert_eq!(m.current().max_files_per_task, 7, "401 保留缓存");
 
-            // 3) 200 + 合法 JSON → 更新缓存与 last_refresh
+            // 3) 200 + 合法 JSON → 更新缓存与 last_refresh（含 effective_scope 捕获）
             let body = serde_json::json!({
                 "version": 1,
                 "relay_allowed": false,
-                "max_files_per_task": 99
+                "max_files_per_task": 99,
+                "effective_scope": "group"
             })
             .to_string();
             let srv200 = spawn_fake_server(200, &body);
@@ -444,6 +515,7 @@ mod tests {
             assert!(!got.relay_allowed);
             assert_eq!(got.max_files_per_task, 99);
             assert_eq!(m.current().max_files_per_task, 99, "成功后缓存更新");
+            assert_eq!(m.last_scope().as_deref(), Some("group"), "捕获生效作用域");
             assert!(m.last_refresh().is_some(), "成功后记录拉取时间");
             // 缓存文件也更新
             let m3 = PolicyManager::load_or_default(dir.path());

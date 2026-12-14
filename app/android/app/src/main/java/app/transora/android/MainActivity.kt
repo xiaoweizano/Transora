@@ -212,7 +212,16 @@ fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
                 if (ui.policyLastRefresh > 0) {
                     val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
                         .format(java.util.Date(ui.policyLastRefresh * 1000))
-                    Text("上次拉取：$ts", style = MaterialTheme.typography.bodySmall)
+                    val scope = when (ui.policyScope) {
+                        "device" -> "设备级"
+                        "group" -> "分组级"
+                        "org" -> "组织级"
+                        else -> null
+                    }
+                    Text(
+                        "上次拉取：$ts" + (scope?.let { " · 来源：$it" } ?: ""),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             } else {
                 Text("企业策略：未纳管（不受企业策略限制）", style = MaterialTheme.typography.bodySmall)

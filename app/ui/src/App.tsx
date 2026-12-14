@@ -107,6 +107,7 @@ export default function App() {
   const [policyInfo, setPolicyInfo] = useState<{
     managed: boolean;
     last_refresh: number | null;
+    scope: string | null;
     policy: Record<string, unknown>;
   } | null>(null);
   const [policyBase, setPolicyBase] = useState<string>("");
@@ -134,7 +135,7 @@ export default function App() {
       .then(setBrowserSessions)
       .catch(() => {});
 
-  type PolicyInfo = { managed: boolean; last_refresh: number | null; policy: Record<string, unknown> };
+  type PolicyInfo = { managed: boolean; last_refresh: number | null; scope: string | null; policy: Record<string, unknown> };
   const refreshPolicy = () => invoke<PolicyInfo>("get_policy").then(setPolicyInfo).catch(() => {});
 
   /** 从控制面拉取企业策略（token 由后端以 DPAPI/0600 保护存储，供离线刷新与审计上报）。 */
@@ -742,6 +743,19 @@ export default function App() {
                   {policyInfo.last_refresh && (
                     <li className="muted">
                       {t("上次拉取")}：{new Date(policyInfo.last_refresh * 1000).toLocaleString()}
+                      {policyInfo.scope && (
+                        <>
+                          {" · "}
+                          {t("策略来源")}：
+                          {t(
+                            policyInfo.scope === "device"
+                              ? "设备级"
+                              : policyInfo.scope === "group"
+                                ? "分组级"
+                                : "组织级"
+                          )}
+                        </>
+                      )}
                     </li>
                   )}
                 </ul>

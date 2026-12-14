@@ -55,6 +55,8 @@ data class AppUiState(
     /** 企业策略（V2.0）：是否纳管 + 拉取时间（0=从未拉取） */
     val policyManaged: Boolean = false,
     val policyLastRefresh: Long = 0,
+    /** 生效策略来源（org|group|device；空 = 未知/旧缓存） */
+    val policyScope: String = "",
     /** 策略摘要（展示用；未纳管时为空） */
     val policySummary: String = "",
 )
@@ -370,6 +372,7 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(
             policyManaged = info.managed,
             policyLastRefresh = info.lastRefresh.toLong(),
+            policyScope = info.scope,
             policySummary = if (info.managed) summaryOf(info.policyJson) else "",
         )
     }

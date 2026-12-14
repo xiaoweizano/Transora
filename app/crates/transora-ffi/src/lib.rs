@@ -770,6 +770,8 @@ pub struct FfiPolicyInfo {
     pub managed: bool,
     /// 最近一次成功拉取的 Unix 秒（0 = 从未拉取）
     pub last_refresh: u64,
+    /// 生效策略来源（org|group|device；空 = 旧缓存/未知）
+    pub scope: String,
     /// 策略 JSON（与控制面 `/v1/policies/effective` 同构）
     pub policy_json: String,
 }
@@ -800,6 +802,7 @@ impl FfiPolicyManager {
         FfiPolicyInfo {
             managed: self.manager.is_managed(),
             last_refresh: self.manager.last_refresh().unwrap_or(0),
+            scope: self.manager.last_scope().unwrap_or_default(),
             policy_json: serde_json::to_string(&policy).unwrap_or_else(|_| "{}".into()),
         }
     }

@@ -64,6 +64,10 @@ const EN: Record<string, string> = {
   "任务文件数上限": "Max files per task",
   "允许平台": "Allowed platforms",
   "上次拉取": "Last fetched",
+  "策略来源": "Policy source",
+  "组织级": "Organization",
+  "分组级": "Group",
+  "设备级": "Device",
   "企业策略由管理员下发并在本机强制执行；策略优先于个人设置，不提供关闭选项。":
     "Organization policy is issued by your admin and enforced locally. It overrides personal settings and cannot be disabled.",
   "控制面地址": "Control plane URL",

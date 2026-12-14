@@ -209,6 +209,9 @@ fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
             if (ui.policyManaged) {
                 Text("企业策略：已纳管（强制生效）", style = MaterialTheme.typography.bodySmall)
                 Text(ui.policySummary, style = MaterialTheme.typography.bodySmall)
+                if (ui.policyGroups.isNotEmpty()) {
+                    Text("所属分组：${ui.policyGroups.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
+                }
                 if (ui.policyLastRefresh > 0) {
                     val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
                         .format(java.util.Date(ui.policyLastRefresh * 1000))

@@ -9,6 +9,7 @@ description = "Transora FFI 层（UniFFI）：V1.2 Android（Kotlin）复用 tra
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 transora-core = { path = "../transora-core" }
 uniffi = { version = "0.33", features = ["tokio", "cli"] }
 tokio = { version = "1", features = ["full"] }

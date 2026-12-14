@@ -59,6 +59,8 @@ data class AppUiState(
     val policyScope: String = "",
     /** 策略摘要（展示用；未纳管时为空） */
     val policySummary: String = "",
+    /** 所属分组（控制面同步；空 = 未同步/未分组） */
+    val policyGroups: List<String> = emptyList(),
 )
 
 /**
@@ -368,12 +370,14 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 同步策略展示状态到 UI（纳管状态 / 拉取时间 / 摘要）。 */
     private fun refreshPolicyState() {
-        val info = runCatching { policy?.info() }.getOrNull() ?: return
+        val pm = policy
+        val info = runCatching { pm?.info() }.getOrNull() ?: return
         _ui.value = _ui.value.copy(
             policyManaged = info.managed,
             policyLastRefresh = info.lastRefresh.toLong(),
             policyScope = info.scope,
             policySummary = if (info.managed) summaryOf(info.policyJson) else "",
+            policyGroups = runCatching { pm?.groupNames().orEmpty() }.getOrDefault(emptyList()),
         )
     }
 

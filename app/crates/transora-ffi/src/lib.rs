@@ -780,6 +780,8 @@ pub struct FfiPolicyInfo {
 #[derive(uniffi::Object)]
 pub struct FfiPolicyManager {
     manager: transora_core::policy::PolicyManager,
+    /// 设备所属分组（控制面同步；解锁后访问）。
+    groups: Mutex<Vec<(String, String)>>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -793,6 +795,7 @@ impl FfiPolicyManager {
         })?;
         Ok(Arc::new(FfiPolicyManager {
             manager: transora_core::policy::PolicyManager::load_or_default(&dir),
+            groups: Mutex::new(Vec::new()),
         }))
     }
 
@@ -817,7 +820,54 @@ impl FfiPolicyManager {
             .refresh(&base_url, &device_token)
             .await
             .map_err(FfiError::from)?;
+        // 同步所属分组（失败不影响策略生效，保留旧值）
+        let _ = self.sync_groups(&base_url, &device_token).await;
         Ok(self.info())
+    }
+
+    /// 同步设备所属分组（控制面 `GET /v1/groups/effective`）。
+    /// 返回同步到的分组数；失败保留旧值并返回错误。
+    pub async fn sync_groups(
+        &self,
+        base_url: String,
+        device_token: String,
+    ) -> Result<u32, FfiError> {
+        #[derive(serde::Deserialize)]
+        struct GroupBrief {
+            id: String,
+            name: String,
+        }
+        let url = format!("{}/v1/groups/effective", base_url.trim_end_matches('/'));
+        let resp = reqwest::Client::new()
+            .get(&url)
+            .header("Authorization", format!("Bearer {device_token}"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| FfiError::Connection {
+                reason: format!("分组同步失败: {e}"),
+            })?;
+        if !resp.status().is_success() {
+            return Err(FfiError::Connection {
+                reason: format!("分组同步失败: HTTP {}", resp.status()),
+            });
+        }
+        let groups: Vec<GroupBrief> = resp.json().await.map_err(|e| FfiError::Connection {
+            reason: format!("分组响应解析失败: {e}"),
+        })?;
+        let count = groups.len() as u32;
+        *self.groups.lock().unwrap() = groups.into_iter().map(|g| (g.id, g.name)).collect();
+        Ok(count)
+    }
+
+    /// 所属分组名列表（空 = 不同步或未分组）。
+    pub fn group_names(&self) -> Vec<String> {
+        self.groups
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, name)| name.clone())
+            .collect()
     }
 
     /// 本地强制校验：返回被拒绝的原因，空字符串表示允许（未纳管时恒为空）。

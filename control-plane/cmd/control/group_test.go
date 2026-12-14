@@ -22,6 +22,7 @@ func newGroupTestMux(t *testing.T) (*server, http.Handler) {
 	mux.HandleFunc("POST /v1/devices", s.registerDevice)
 	mux.HandleFunc("POST /v1/devices/{id}/approve", s.deviceAction("approve"))
 	mux.HandleFunc("GET /v1/policies/effective", s.effectivePolicy)
+	mux.HandleFunc("GET /v1/groups/effective", s.effectiveGroups)
 	mux.HandleFunc("PUT /v1/orgs/{id}/policy", s.updatePolicy)
 	mux.HandleFunc("PUT /v1/orgs/{id}/groups/{gid}/policy", s.scopePolicy("group"))
 	mux.HandleFunc("DELETE /v1/orgs/{id}/groups/{gid}/policy", s.scopePolicy("group"))

@@ -59,12 +59,75 @@ pub mod app_lib {
         pub relay_url: Option<String>,
         /// 企业策略（V2.0）：本地缓存 + 控制面拉取；未纳管时强制入口全部放行
         pub policy: Arc<transora_core::policy::PolicyManager>,
+        /// 企业审计（V2.0）：纳管状态下的最小元数据事件队列
+        pub audit: Arc<transora_core::audit::AuditQueue>,
     }
 
     impl AppState {
         /// 打开数据库连接（每次命令独立连接，避免跨线程共享句柄）。
         pub fn db(&self) -> CoreResult<rusqlite::Connection> {
             transora_core::store::open(&self.db_path)
+        }
+
+        /// 数据目录（凭证文件等）。
+        fn data_dir(&self) -> PathBuf {
+            self.db_path.parent().unwrap_or(&self.db_path).to_path_buf()
+        }
+
+        /// 读取企业控制面凭证（base URL + 设备 token）；未配置返回 None。
+        /// token 以 DPAPI（Windows）/ 0600（Unix）保护的文件存储，不落其它位置。
+        fn control_credentials(&self) -> Option<(String, String)> {
+            let db = self.db().ok()?;
+            let base = db
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'control_url'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .filter(|s| !s.trim().is_empty())?;
+            let stored = std::fs::read(self.data_dir().join("control-token.bin")).ok()?;
+            let raw = transora_core::identity::unprotect_key_bytes(&stored).ok()?;
+            let token = String::from_utf8(raw).ok()?.trim().to_string();
+            if token.is_empty() {
+                return None;
+            }
+            Some((base, token))
+        }
+
+        /// 记录一条审计事件并在后台尝试上报（未纳管或未配置控制面 → 不记录）。
+        fn record_audit(
+            &self,
+            peer: &str,
+            direction: &str,
+            bytes: u64,
+            file_count: u32,
+            result: &str,
+            connection: &str,
+        ) {
+            if !self.policy.is_managed() {
+                return;
+            }
+            let Some((base, token)) = self.control_credentials() else {
+                tracing::debug!("审计事件未上报：缺少控制面凭证");
+                return;
+            };
+            let event = transora_core::audit::AuditEvent::new(
+                &self.identity.device_id().to_string(),
+                peer,
+                direction,
+                bytes,
+                file_count,
+                result,
+                connection,
+            );
+            self.audit.record(event);
+            let audit = self.audit.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = audit.flush(&base, &token).await {
+                    tracing::debug!(error_kind = "audit", "审计上报暂未成功（保留队列）: {e}");
+                }
+            });
         }
     }
 
@@ -225,6 +288,7 @@ pub mod app_lib {
                     browser_conns: Mutex::new(HashMap::new()),
                     relay_url: relay_url.clone(),
                     policy,
+                    audit: Arc::new(transora_core::audit::AuditQueue::new()),
                 });
                 app.manage(state.clone());
                 // 关闭窗口拦截：托盘驻留时仅隐藏（可在设置中关闭该行为）
@@ -311,6 +375,26 @@ pub mod app_lib {
             }
         }
         out
+    }
+
+    /// 写保护凭证文件：Unix 以 0600 创建；Windows 内容已由 DPAPI 保护。
+    fn write_secret_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?;
+            f.write_all(bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, bytes)
+        }
     }
 
     fn hostname_of() -> String {
@@ -601,6 +685,15 @@ pub mod app_lib {
                             );
                             let _ = transfers::finish_task(&db, &task_id, ok, None, "relay");
                         }
+                        // 企业审计：浏览器会话接收（未纳管时不记录）
+                        state_for_events.record_audit(
+                            "browser",
+                            "recv",
+                            files.iter().map(|f| f.size).sum(),
+                            files.len() as u32,
+                            if ok { "ok" } else { "failed" },
+                            "relay",
+                        );
                     }
                     let _ = handle_for_events.emit(
                         "transfer-done",
@@ -738,6 +831,15 @@ pub mod app_lib {
                     );
                     let _ = transfers::finish_task(&db, &outcome.task_id, true, None, "lan_direct");
                 }
+                // 企业审计：接收完成（未纳管时不记录）
+                state.record_audit(
+                    &remote,
+                    "recv",
+                    manifest_files.iter().map(|f| f.size).sum(),
+                    manifest_files.len() as u32,
+                    if outcome.verified { "ok" } else { "failed" },
+                    "direct",
+                );
                 let _ = handle.emit(
                     "transfer-done",
                     serde_json::json!({
@@ -919,6 +1021,15 @@ pub mod app_lib {
                     );
                     let _ = transfers::finish_task(&db, &outcome.task_id, true, None, "lan_direct");
                 }
+                // 企业审计：接收完成（未纳管时不记录）
+                state.record_audit(
+                    &remote,
+                    "recv",
+                    manifest_files.iter().map(|f| f.size).sum(),
+                    manifest_files.len() as u32,
+                    if outcome.verified { "ok" } else { "failed" },
+                    "direct",
+                );
                 let _ = handle.emit(
                     "transfer-done",
                     serde_json::json!({
@@ -1154,6 +1265,12 @@ pub mod app_lib {
         let handle_for_progress = app.clone();
         let s2 = s.clone();
         let task_id2 = task_id.clone();
+        // 审计用规模（files 随后被 move 进发送函数）
+        let audit_count = files.len() as u32;
+        let audit_bytes: u64 = files
+            .iter()
+            .map(|(p, _)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
         // 浏览器端 wasm 为 v1 协议（协议文档 §10/§11）
         let result = connectivity::transfer::run_send(&conn, &task_id2, files, move |p| {
             let _ = handle_for_progress.emit(
@@ -1176,6 +1293,15 @@ pub mod app_lib {
                 let db = s2.db().map_err(|e| e.to_string())?;
                 let _ =
                     transfers::finish_task(&db, &outcome.task_id, outcome.verified, None, "relay");
+                // 企业审计：浏览器会话（未纳管时不记录）
+                s2.record_audit(
+                    "browser",
+                    "send",
+                    audit_bytes,
+                    audit_count,
+                    if outcome.verified { "ok" } else { "failed" },
+                    &outcome.connection,
+                );
                 let _ = app.emit(
                     "transfer-done",
                     serde_json::json!({
@@ -1189,6 +1315,14 @@ pub mod app_lib {
             Err(e) => {
                 let db = s2.db().map_err(|e2| e2.to_string())?;
                 let _ = transfers::finish_task(&db, &task_id, false, Some(&e), "relay");
+                s2.record_audit(
+                    "browser",
+                    "send",
+                    audit_bytes,
+                    audit_count,
+                    "failed",
+                    "relay",
+                );
                 let _ = app.emit(
                     "transfer-done",
                     serde_json::json!({
@@ -1297,6 +1431,12 @@ pub mod app_lib {
             .lock()
             .unwrap()
             .insert(task_id.clone(), paths.clone());
+        // 审计用规模（files 随后被 move 进发送函数）
+        let audit_count = files.len() as u32;
+        let audit_bytes: u64 = files
+            .iter()
+            .map(|(p, _)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
         let state_for_cleanup = s.clone();
         let result = match version {
             connectivity::TransferVersion::V2 => {
@@ -1350,6 +1490,15 @@ pub mod app_lib {
                     None,
                     &outcome.connection,
                 );
+                // 企业审计：发送完成（未纳管时不记录）
+                s2.record_audit(
+                    &device_id,
+                    "send",
+                    audit_bytes,
+                    audit_count,
+                    if outcome.verified { "ok" } else { "failed" },
+                    &outcome.connection,
+                );
                 let _ = handle.emit(
                     "transfer-done",
                     serde_json::json!({
@@ -1364,6 +1513,14 @@ pub mod app_lib {
                 let db = s2.db().map_err(|e2| e2.to_string())?;
                 let kind = connectivity::transfer::connection_kind(&conn);
                 let _ = transfers::finish_task(&db, &task_id, false, Some(&e), &kind);
+                s2.record_audit(
+                    &device_id,
+                    "send",
+                    audit_bytes,
+                    audit_count,
+                    "failed",
+                    &kind,
+                );
                 let _ = handle.emit(
                     "transfer-done",
                     serde_json::json!({
@@ -1484,7 +1641,9 @@ pub mod app_lib {
         })
     }
 
-    /// 从控制面刷新企业策略（设备 token 仅经内存传递，不落库不打日志）。
+    /// 从控制面刷新企业策略（设备 token 仅经内存传递，不落日志）。
+    /// 成功后持久化：base URL 入 settings，token 以 DPAPI/0600 保护文件存储
+    /// （供离线刷新与审计上报使用；退出管理由管理员在控制面撤销设备）。
     #[tauri::command]
     async fn refresh_policy(
         state: tauri::State<'_, Arc<AppState>>,
@@ -1496,6 +1655,20 @@ pub mod app_lib {
             .refresh(&base_url, &device_token)
             .await
             .map_err(|e| e.to_string())?;
+        let base = base_url.trim().to_string();
+        let token = device_token.trim().as_bytes();
+        {
+            let db = state.inner().db().map_err(|e| e.to_string())?;
+            db.execute(
+                "INSERT INTO settings (key, value) VALUES ('control_url', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![base],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let (bytes, _protected) = transora_core::identity::protect_key_bytes(token);
+        write_secret_file(&state.inner().data_dir().join("control-token.bin"), &bytes)
+            .map_err(|e| format!("保存凭证失败: {e}"))?;
         Ok(serde_json::to_value(&p).unwrap_or_default())
     }
 

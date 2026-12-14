@@ -123,7 +123,9 @@ const KEY_FILE_MAGIC: &[u8; 8] = b"TRSKDP01";
 
 /// 平台化私钥保护：Windows 用 DPAPI（用户作用域），其余平台直通。
 /// 返回 (落盘字节, 是否已加密)。
-fn protect_key_bytes(raw: &[u8]) -> (Vec<u8>, bool) {
+///
+/// 同时用于企业控制面凭证（设备 token）的保护存储。
+pub fn protect_key_bytes(raw: &[u8]) -> (Vec<u8>, bool) {
     #[cfg(windows)]
     {
         match keyprotect::protect(raw) {
@@ -145,7 +147,9 @@ fn protect_key_bytes(raw: &[u8]) -> (Vec<u8>, bool) {
 }
 
 /// 平台化私钥还原：识别魔数（Windows DPAPI）或旧明文格式。
-fn unprotect_key_bytes(stored: &[u8]) -> Result<Vec<u8>> {
+///
+/// 同时用于企业控制面凭证（设备 token）的保护存储。
+pub fn unprotect_key_bytes(stored: &[u8]) -> Result<Vec<u8>> {
     if stored.starts_with(KEY_FILE_MAGIC) {
         #[cfg(windows)]
         {

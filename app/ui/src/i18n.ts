@@ -69,7 +69,7 @@ const EN: Record<string, string> = {
   "控制面地址": "Control plane URL",
   "控制面地址（如 http://control.example.com:8800）": "Control plane URL (e.g. http://control.example.com:8800)",
   "设备 token": "Device token",
-  "设备 token（仅本次请求使用）": "Device token (used for this request only)",
+  "设备 token（本机保护存储，用于刷新与审计）": "Device token (stored protected locally for refresh and audit)",
   "拉取策略": "Fetch policy",
   "拉取中…": "Fetching…",
   "请填写控制面地址与设备 token": "Please fill in the control plane URL and device token",

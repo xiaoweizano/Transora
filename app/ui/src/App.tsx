@@ -137,7 +137,7 @@ export default function App() {
   type PolicyInfo = { managed: boolean; last_refresh: number | null; policy: Record<string, unknown> };
   const refreshPolicy = () => invoke<PolicyInfo>("get_policy").then(setPolicyInfo).catch(() => {});
 
-  /** 从控制面拉取企业策略（设备 token 只随本次请求，不落库）。 */
+  /** 从控制面拉取企业策略（token 由后端以 DPAPI/0600 保护存储，供离线刷新与审计上报）。 */
   const pullPolicy = async () => {
     if (!policyBase.trim() || !policyToken.trim()) {
       setToast({ ok: false, text: t("请填写控制面地址与设备 token") });
@@ -149,7 +149,7 @@ export default function App() {
         baseUrl: policyBase.trim(),
         deviceToken: policyToken.trim(),
       });
-      setPolicyToken(""); // token 用后即弃，不回显
+      setPolicyToken(""); // 输入框清空，不回显
       await refreshPolicy();
       setToast({ ok: true, text: t("企业策略已更新") });
     } catch (e) {
@@ -758,7 +758,7 @@ export default function App() {
                 />
                 <input
                   type="password"
-                  placeholder={t("设备 token（仅本次请求使用）")}
+                  placeholder={t("设备 token（本机保护存储，用于刷新与审计）")}
                   aria-label={t("设备 token")}
                   value={policyToken}
                   onChange={(e) => setPolicyToken(e.target.value)}

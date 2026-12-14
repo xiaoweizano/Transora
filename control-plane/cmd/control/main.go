@@ -505,8 +505,11 @@ func main() {
 		s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
+	// 写操作限流（设计稿 §3：token 维度 429 + Retry-After；PoC 内存固定窗口）
+	limiter := newRateLimiter(120, time.Minute)
+
 	log.Printf("Transora 控制面 PoC 监听 %s（数据: %s）", *addr, *dataPath)
-	if err := http.ListenAndServe(*addr, mux); err != nil {
+	if err := http.ListenAndServe(*addr, limiter.wrap(mux)); err != nil {
 		log.Fatal(err)
 	}
 }

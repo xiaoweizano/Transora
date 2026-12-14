@@ -1,11 +1,16 @@
 # 变更日志
 
-## 控制面加固批次（2026-12-14，commits d9c3019 → 34967b7）
+## 控制面加固批次（2026-12-14，commits d9c3019 → Webhook）
 
 - **限流（d9c3019）**：写操作按 Bearer token 维度固定窗口限流（默认 120 次/分钟），
   超限 429 + `Retry-After`；GET/HEAD 放行；读/写不同 token 独立计数
 - **设备组服务端（34967b7）**：`POST/GET /v1/orgs/{id}/groups`、成员增删（幂等、组织内设备校验）、
   删除分组；跨组织隔离（403/404）；管理员 token 鉴权；含生命周期与隔离测试
+- **审计导出**：`GET /v1/orgs/{id}/audit/export?format=csv|json&since=`
+  （管理员鉴权、上限 10000 条、隐私字段白名单）
+- **Webhook**：`PUT /v1/orgs/{id}/webhook` 配置推送地址（URL 校验、密钥不回显）；
+  审计事件异步推送，`X-Transora-Timestamp` + `X-Transora-Signature: sha256=HMAC(secret, ts.body)`
+  防篡改/防重放；PoC 不重试（失败仅日志）
 
 ## 审计上报与端到端冒烟（2026-12-14，commits 92b8cc9 → 73aee6b）
 

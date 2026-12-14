@@ -71,9 +71,10 @@ CI 产物：`browser-wasm-pkg`（部署到 `app/browser/pkg/`）、`uniffi-kotli
 
 1. 控制面 PoC → 正式实现：按设计稿换 PostgreSQL + 迁移 + OIDC（先确认目标客户优先级）
 2. ~~客户端 policy 模块（transora-core）：消费 `/v1/policies/effective` 并本地强制~~
-   → **客户端侧已完成（2026-12-12，49dc2f2）**：`PolicyManager`（缓存/拉取/离线保留/未纳管放行），
-   桌面端传输/接收/Relay 链路已接线，`get_policy`/`refresh_policy` 命令；待与服务端联调
-3. 审计上报（最小元数据）端到端联调
+   → **已完成（2026-12-12，49dc2f2 + 后续批次）**：`PolicyManager`（缓存/拉取/离线保留/未纳管放行），
+   桌面端、Android（FFI）、浏览器（页面）三端均已消费；控制面补审计与策略写入接口；
+   剩余：正式控制面（PostgreSQL/OIDC）联调
+3. 审计上报（最小元数据）端到端联调 → **控制面接收侧已完成（8bb4e21）**，客户端上报待正式版接入
 4. 设备组服务端化（当前为本地分组）
 
 ## 7. 已记录的遗留（低优先级）

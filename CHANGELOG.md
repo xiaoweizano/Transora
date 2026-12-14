@@ -1,5 +1,20 @@
 # 变更日志
 
+## 企业策略端到端批次（2026-12-12 ~ 12-14，commits 5dc544a → 7901c46）
+
+- **UI 策略面板（5dc544a）**：设置页展示纳管状态/策略摘要/上次拉取，控制面地址与设备 token 拉取入口；
+  token 用后即清、不回显；无旁路开关
+- **控制面审计（8bb4e21）**：`POST /v1/audit` 批量上报（设备 token、白名单字段与枚举校验、服务端定归属）、
+  `GET /v1/orgs/{id}/audit` 管理员查询（result/since/limit）；隐私测试确认文件名/路径不入库
+- **控制面策略写入（fbdf49b）**：`PUT /v1/orgs/{id}/policy`（管理员鉴权、字段校验、版本递增、管理审计）；
+  与设备拉取闭环测试
+- **CLI 正式版雏形（8fdee51）**：全局 `--json`、`devices`、`history` 子命令
+- **FFI 策略门面（8fdee51）**：`FfiPolicyManager`（info/refresh/check_transfer/check_relay/check_external_device）
+- **Android 消费策略（4a03edb）**：启动先加载策略缓存并过滤违规 Relay；发送前文件数/大小/外部设备校验；
+  设置项 Relay 校验；策略状态展示（纳管/摘要/上次拉取）
+- **浏览器消费策略（7901c46）**：页面拉取 `/v1/policies/effective`、localStorage 缓存（离线可用）、
+  上传前文件数/单文件大小校验；token 用后即清
+
 ## 功能收尾批次（2026-12-12，commits 49dc2f2 → d1f667b）
 
 ### V2.0 客户端策略模块（49dc2f2）

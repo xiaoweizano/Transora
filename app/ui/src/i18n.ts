@@ -64,6 +64,7 @@ const EN: Record<string, string> = {
   "任务文件数上限": "Max files per task",
   "允许平台": "Allowed platforms",
   "上次拉取": "Last fetched",
+  "所属分组": "Groups",
   "策略来源": "Policy source",
   "组织级": "Organization",
   "分组级": "Group",

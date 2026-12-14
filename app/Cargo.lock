@@ -6080,6 +6080,7 @@ version = "0.1.0"
 dependencies = [
  "directories",
  "iroh",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

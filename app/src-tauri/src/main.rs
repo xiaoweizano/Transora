@@ -61,6 +61,8 @@ pub mod app_lib {
         pub policy: Arc<transora_core::policy::PolicyManager>,
         /// 企业审计（V2.0）：纳管状态下的最小元数据事件队列
         pub audit: Arc<transora_core::audit::AuditQueue>,
+        /// 设备所属分组（控制面同步；(id, name) 列表）
+        pub device_groups: Mutex<Vec<(String, String)>>,
     }
 
     impl AppState {
@@ -289,6 +291,7 @@ pub mod app_lib {
                     relay_url: relay_url.clone(),
                     policy,
                     audit: Arc::new(transora_core::audit::AuditQueue::new()),
+                    device_groups: Mutex::new(Vec::new()),
                 });
                 app.manage(state.clone());
                 // 关闭窗口拦截：托盘驻留时仅隐藏（可在设置中关闭该行为）
@@ -357,6 +360,7 @@ pub mod app_lib {
                 revoke_browser_session,
                 send_to_browser,
                 get_policy,
+                fetch_device_groups,
                 refresh_policy,
             ])
             .run(tauri::generate_context!())
@@ -1634,13 +1638,54 @@ pub mod app_lib {
     #[tauri::command]
     fn get_policy(state: tauri::State<'_, Arc<AppState>>) -> serde_json::Value {
         let p = state.inner().policy.current();
+        let groups = state
+            .inner()
+            .device_groups
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+            .collect::<Vec<_>>();
         serde_json::json!({
             "managed": state.inner().policy.is_managed(),
             "last_refresh": state.inner().policy.last_refresh(),
             // 生效来源（org|group|device；null = 旧缓存/未知）
             "scope": state.inner().policy.last_scope(),
+            "groups": groups,
             "policy": serde_json::to_value(&p).unwrap_or_default(),
         })
+    }
+
+    /// 同步设备所属分组（用已存控制面凭证；未配置或拉取失败时保留旧值）。
+    #[tauri::command]
+    async fn fetch_device_groups(state: tauri::State<'_, Arc<AppState>>) -> Result<usize, String> {
+        let Some((base, token)) = state.inner().control_credentials() else {
+            return Err("未配置控制面凭证".into());
+        };
+        let url = format!("{}/v1/groups/effective", base.trim_end_matches('/'));
+        let resp = reqwest::Client::new()
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| format!("分组同步失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("分组同步失败: HTTP {}", resp.status()));
+        }
+        #[derive(serde::Deserialize)]
+        struct GroupBrief {
+            id: String,
+            name: String,
+        }
+        let groups: Vec<GroupBrief> = resp
+            .json()
+            .await
+            .map_err(|e| format!("分组响应解析失败: {e}"))?;
+        let count = groups.len();
+        *state.inner().device_groups.lock().unwrap() =
+            groups.into_iter().map(|g| (g.id, g.name)).collect();
+        Ok(count)
     }
 
     /// 从控制面刷新企业策略（设备 token 仅经内存传递，不落日志）。
@@ -1671,6 +1716,32 @@ pub mod app_lib {
         let (bytes, _protected) = transora_core::identity::protect_key_bytes(token);
         write_secret_file(&state.inner().data_dir().join("control-token.bin"), &bytes)
             .map_err(|e| format!("保存凭证失败: {e}"))?;
+        // 同步设备所属分组（失败不影响策略生效，仅提示）
+        let st = state.inner();
+        if st.control_credentials().is_some() {
+            let url = format!("{}/v1/groups/effective", base.trim_end_matches('/'));
+            let token = st.control_credentials().map(|(_, t)| t).unwrap_or_default();
+            match reqwest::Client::new()
+                .get(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    #[derive(serde::Deserialize)]
+                    struct GroupBrief {
+                        id: String,
+                        name: String,
+                    }
+                    if let Ok(groups) = resp.json::<Vec<GroupBrief>>().await {
+                        *st.device_groups.lock().unwrap() =
+                            groups.into_iter().map(|g| (g.id, g.name)).collect();
+                    }
+                }
+                _ => tracing::debug!("分组同步失败（保留旧值）"),
+            }
+        }
         Ok(serde_json::to_value(&p).unwrap_or_default())
     }
 

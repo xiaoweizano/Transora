@@ -9,6 +9,7 @@ description = "Transora 桌面壳（Tauri 2）：桥接 transora-core 与 UI"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+reqwest.workspace = true
 transora-core = { path = "../crates/transora-core" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"

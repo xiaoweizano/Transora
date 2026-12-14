@@ -108,6 +108,7 @@ export default function App() {
     managed: boolean;
     last_refresh: number | null;
     scope: string | null;
+    groups: { id: string; name: string }[];
     policy: Record<string, unknown>;
   } | null>(null);
   const [policyBase, setPolicyBase] = useState<string>("");
@@ -135,7 +136,7 @@ export default function App() {
       .then(setBrowserSessions)
       .catch(() => {});
 
-  type PolicyInfo = { managed: boolean; last_refresh: number | null; scope: string | null; policy: Record<string, unknown> };
+  type PolicyInfo = { managed: boolean; last_refresh: number | null; scope: string | null; groups: { id: string; name: string }[]; policy: Record<string, unknown> };
   const refreshPolicy = () => invoke<PolicyInfo>("get_policy").then(setPolicyInfo).catch(() => {});
 
   /** 从控制面拉取企业策略（token 由后端以 DPAPI/0600 保护存储，供离线刷新与审计上报）。 */
@@ -150,6 +151,7 @@ export default function App() {
         baseUrl: policyBase.trim(),
         deviceToken: policyToken.trim(),
       });
+      await invoke("fetch_device_groups").catch(() => {}); // 分组同步失败不影响策略
       setPolicyToken(""); // 输入框清空，不回显
       await refreshPolicy();
       setToast({ ok: true, text: t("企业策略已更新") });
@@ -740,6 +742,14 @@ export default function App() {
                     {t("允许平台")}：
                     {(policyInfo.policy.allowed_platforms as string[] | undefined)?.join(", ") || "—"}
                   </li>
+                  {policyInfo.groups && policyInfo.groups.length > 0 && (
+                    <li>
+                      {t("所属分组")}：
+                      {(policyInfo.groups as { id: string; name: string }[])
+                        .map((g) => g.name)
+                        .join(", ")}
+                    </li>
+                  )}
                   {policyInfo.last_refresh && (
                     <li className="muted">
                       {t("上次拉取")}：{new Date(policyInfo.last_refresh * 1000).toLocaleString()}

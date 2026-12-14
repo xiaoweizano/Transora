@@ -9,6 +9,7 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/csv"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -609,6 +610,54 @@ func (s *server) groupActions(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// 管理员导出审计（CSV/JSON；支持 since 过滤；导出上限 10000 条）。
+// GET /v1/orgs/{id}/audit/export?format=csv|json&since=RFC3339
+func (s *server) exportAudit(w http.ResponseWriter, r *http.Request) {
+	orgID := r.PathValue("id")
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	org, ok := s.db.Orgs[orgID]
+	if !ok {
+		s.err(w, http.StatusNotFound, "org not found")
+		return
+	}
+	if r.Header.Get("Authorization") != "Bearer "+org.AdminToken {
+		s.err(w, http.StatusForbidden, "admin token invalid")
+		return
+	}
+	since := r.URL.Query().Get("since")
+	rows := []*AuditEvent{}
+	for i := len(s.db.Audit) - 1; i >= 0 && len(rows) < auditRetentionTrunc; i-- {
+		e := s.db.Audit[i]
+		if e.OrgID != orgID || (since != "" && e.ReceivedAt < since) {
+			continue
+		}
+		rows = append(rows, e)
+	}
+	switch r.URL.Query().Get("format") {
+	case "json", "":
+		s.writeJSON(w, http.StatusOK, rows)
+	case "csv":
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="transora-audit-`+orgID+`.csv"`)
+		cw := csv.NewWriter(w)
+		_ = cw.Write([]string{
+			"id", "actor_device", "peer_device", "direction", "bytes", "file_count",
+			"result", "connection", "occurred_at", "received_at",
+		})
+		for _, e := range rows {
+			_ = cw.Write([]string{
+				e.ID, e.ActorDevice, e.PeerDevice, e.Direction,
+				strconv.FormatInt(e.Bytes, 10), strconv.Itoa(e.FileCount),
+				e.Result, e.Connection, e.OccurredAt, e.ReceivedAt,
+			})
+		}
+		cw.Flush()
+	default:
+		s.err(w, http.StatusBadRequest, "format must be csv or json")
+	}
+}
+
 // 单行字段截断（防超长输入撑大存储）。
 func truncate(s string, n int) string {
 	if len(s) <= n {
@@ -638,6 +687,7 @@ func main() {
 	mux.HandleFunc("PUT /v1/orgs/{id}/policy", s.updatePolicy)
 	mux.HandleFunc("POST /v1/audit", s.reportAudit)
 	mux.HandleFunc("GET /v1/orgs/{id}/audit", s.listAudit)
+	mux.HandleFunc("GET /v1/orgs/{id}/audit/export", s.exportAudit)
 	mux.HandleFunc("POST /v1/orgs/{id}/groups", s.createGroup)
 	mux.HandleFunc("GET /v1/orgs/{id}/groups", s.listGroups)
 	mux.HandleFunc("POST /v1/orgs/{id}/groups/{gid}/devices", s.groupActions)

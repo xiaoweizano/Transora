@@ -21,6 +21,7 @@ func newAuditTestServer(t *testing.T) (*server, http.Handler) {
 	mux.HandleFunc("POST /v1/devices/{id}/revoke", s.deviceAction("revoke"))
 	mux.HandleFunc("POST /v1/audit", s.reportAudit)
 	mux.HandleFunc("GET /v1/orgs/{id}/audit", s.listAudit)
+	mux.HandleFunc("GET /v1/orgs/{id}/audit/export", s.exportAudit)
 	return s, mux
 }
 
@@ -149,6 +150,69 @@ func TestAuditRejectsUntrustedAndInvalid(t *testing.T) {
 	}
 	if w := doJSON(t, h, "POST", "/v1/audit", deviceToken, map[string]any{"events": big}); w.Code != http.StatusBadRequest {
 		t.Errorf("超批量应 400，得到 %d", w.Code)
+	}
+}
+
+func TestAuditExportCSVAndAuth(t *testing.T) {
+	_, h := newAuditTestServer(t)
+	orgID, adminToken, _, deviceToken := setupOrgWithDevice(t, h)
+
+	// 两条事件
+	for i := 0; i < 2; i++ {
+		if w := doJSON(t, h, "POST", "/v1/audit", deviceToken, map[string]any{"events": []any{validEvent()}}); w.Code != http.StatusAccepted {
+			t.Fatalf("上报失败: %d", w.Code)
+		}
+	}
+
+	// CSV 导出
+	req := httptest.NewRequest("GET", "/v1/orgs/"+orgID+"/audit/export?format=csv", nil)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("CSV 导出失败: %d %s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); !bytes.Contains([]byte(ct), []byte("text/csv")) {
+		t.Errorf("Content-Type 应为 text/csv，得到 %s", ct)
+	}
+	lines := bytes.Split(bytes.TrimSpace(w.Body.Bytes()), []byte("\n"))
+	if len(lines) != 3 { // header + 2 行
+		t.Fatalf("CSV 应有 3 行（表头+2 事件），得到 %d: %s", len(lines), w.Body.String())
+	}
+	header := string(lines[0])
+	for _, col := range []string{"actor_device", "peer_device", "result", "occurred_at"} {
+		if !bytes.Contains([]byte(header), []byte(col)) {
+			t.Errorf("CSV 表头缺少列 %s: %s", col, header)
+		}
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte("file_name")) || bytes.Contains(w.Body.Bytes(), []byte("path")) {
+		t.Error("导出不得包含文件名/路径字段（隐私约束）")
+	}
+
+	// JSON 导出（默认）
+	req = httptest.NewRequest("GET", "/v1/orgs/"+orgID+"/audit/export", nil)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	var rows []AuditEvent
+	if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil || len(rows) != 2 {
+		t.Fatalf("JSON 导出应有 2 条: %v %s", err, w.Body.String())
+	}
+
+	// 非法 format → 400；设备 token → 403
+	req = httptest.NewRequest("GET", "/v1/orgs/"+orgID+"/audit/export?format=xlsx", nil)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("非法 format 应 400，得到 %d", w.Code)
+	}
+	req = httptest.NewRequest("GET", "/v1/orgs/"+orgID+"/audit/export?format=csv", nil)
+	req.Header.Set("Authorization", "Bearer "+deviceToken)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("设备 token 导出应 403，得到 %d", w.Code)
 	}
 }
 

@@ -19,6 +19,7 @@ func newPagingTestMux(t *testing.T) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/orgs", s.createOrg)
 	mux.HandleFunc("POST /v1/devices", s.registerDevice)
+	mux.HandleFunc("POST /v1/devices/{id}/approve", s.deviceAction("approve"))
 	mux.HandleFunc("GET /v1/devices", s.listDevices)
 	return mux
 }

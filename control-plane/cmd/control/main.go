@@ -58,7 +58,18 @@ type DB struct {
 	Orgs     map[string]*Org    `json:"orgs"`
 	Devices  map[string]*Device `json:"devices"`
 	Policies map[string]*Policy `json:"policies"` // org_id → policy
+	Groups   map[string]*Group  `json:"groups"`   // group_id → group
 	Audit    []*AuditEvent      `json:"audit"`    // 最小元数据审计事件（追加写）
+}
+
+// Group：组织内设备分组（V2.0 团队协作）。
+// PoC 仅组织结构（成员管理）；分组级策略分配在正式实现中按 org→group→device 优先级合并。
+type Group struct {
+	ID        string   `json:"id"`
+	OrgID     string   `json:"org_id"`
+	Name      string   `json:"name"`
+	DeviceIDs []string `json:"device_ids"`
+	CreatedAt string   `json:"created_at"`
 }
 
 // AuditEvent：传输/管理操作的最小元数据审计。
@@ -93,7 +104,7 @@ const (
 )
 
 func loadDB(path string) (*DB, error) {
-	db := &DB{path: path, Orgs: map[string]*Org{}, Devices: map[string]*Device{}, Policies: map[string]*Policy{}}
+	db := &DB{path: path, Orgs: map[string]*Org{}, Devices: map[string]*Device{}, Policies: map[string]*Policy{}, Groups: map[string]*Group{}}
 	if b, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(b, db); err != nil {
 			return nil, err
@@ -107,6 +118,9 @@ func loadDB(path string) (*DB, error) {
 	}
 	if db.Policies == nil {
 		db.Policies = map[string]*Policy{}
+	}
+	if db.Groups == nil {
+		db.Groups = map[string]*Group{}
 	}
 	return db, nil
 }
@@ -472,6 +486,129 @@ func validatePolicy(p *Policy) string {
 	return ""
 }
 
+// ── 设备组（V2.0 团队协作，PoC：组织结构 + 成员管理） ──
+
+// requireAdmin 校验路径参数 org_id 的管理员 token。返回 org 或已写出错误。
+func (s *server) requireAdmin(w http.ResponseWriter, r *http.Request) (*Org, bool) {
+	org, ok := s.db.Orgs[r.PathValue("id")]
+	if !ok {
+		s.err(w, http.StatusNotFound, "org not found")
+		return nil, false
+	}
+	if r.Header.Get("Authorization") != "Bearer "+org.AdminToken {
+		s.err(w, http.StatusForbidden, "admin token invalid")
+		return nil, false
+	}
+	return org, true
+}
+
+// 创建分组（管理员）。
+// POST /v1/orgs/{id}/groups {"name":"研发部"}
+func (s *server) createGroup(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name == "" {
+		s.err(w, http.StatusBadRequest, "name required")
+		return
+	}
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	org, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	for _, g := range s.db.Groups {
+		if g.OrgID == org.ID && g.Name == body.Name {
+			s.err(w, http.StatusConflict, "group name exists")
+			return
+		}
+	}
+	group := &Group{
+		ID: randToken()[:8], OrgID: org.ID, Name: body.Name,
+		DeviceIDs: []string{}, CreatedAt: now(),
+	}
+	s.db.Groups[group.ID] = group
+	_ = s.db.save()
+	s.writeJSON(w, http.StatusCreated, group)
+}
+
+// 分组列表（管理员）。
+// GET /v1/orgs/{id}/groups
+func (s *server) listGroups(w http.ResponseWriter, r *http.Request) {
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	org, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	out := []*Group{}
+	for _, g := range s.db.Groups {
+		if g.OrgID == org.ID {
+			out = append(out, g)
+		}
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+// 分组操作（管理员）：加成员 / 移除成员 / 删除分组。
+// POST   /v1/orgs/{id}/groups/{gid}/devices   {"device_id":"..."}
+// DELETE /v1/orgs/{id}/groups/{gid}/devices/{device_id}
+// DELETE /v1/orgs/{id}/groups/{gid}
+func (s *server) groupActions(w http.ResponseWriter, r *http.Request) {
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	org, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	group, ok := s.db.Groups[r.PathValue("gid")]
+	if !ok || group.OrgID != org.ID {
+		s.err(w, http.StatusNotFound, "group not found")
+		return
+	}
+	switch {
+	case r.Method == http.MethodDelete && r.PathValue("device_id") == "":
+		delete(s.db.Groups, group.ID)
+		_ = s.db.save()
+		s.writeJSON(w, http.StatusOK, map[string]string{"deleted": group.ID})
+	case r.Method == http.MethodDelete:
+		deviceID := r.PathValue("device_id")
+		kept := group.DeviceIDs[:0]
+		for _, d := range group.DeviceIDs {
+			if d != deviceID {
+				kept = append(kept, d)
+			}
+		}
+		group.DeviceIDs = kept
+		_ = s.db.save()
+		s.writeJSON(w, http.StatusOK, group)
+	default: // POST 加成员
+		var body struct {
+			DeviceID string `json:"device_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.DeviceID == "" {
+			s.err(w, http.StatusBadRequest, "device_id required")
+			return
+		}
+		// 成员必须是本组织已注册设备
+		dev, ok := s.db.Devices[body.DeviceID]
+		if !ok || dev.OrgID != org.ID {
+			s.err(w, http.StatusBadRequest, "device not in org")
+			return
+		}
+		for _, d := range group.DeviceIDs {
+			if d == body.DeviceID {
+				s.writeJSON(w, http.StatusOK, group) // 幂等
+				return
+			}
+		}
+		group.DeviceIDs = append(group.DeviceIDs, body.DeviceID)
+		_ = s.db.save()
+		s.writeJSON(w, http.StatusOK, group)
+	}
+}
+
 // 单行字段截断（防超长输入撑大存储）。
 func truncate(s string, n int) string {
 	if len(s) <= n {
@@ -501,6 +638,11 @@ func main() {
 	mux.HandleFunc("PUT /v1/orgs/{id}/policy", s.updatePolicy)
 	mux.HandleFunc("POST /v1/audit", s.reportAudit)
 	mux.HandleFunc("GET /v1/orgs/{id}/audit", s.listAudit)
+	mux.HandleFunc("POST /v1/orgs/{id}/groups", s.createGroup)
+	mux.HandleFunc("GET /v1/orgs/{id}/groups", s.listGroups)
+	mux.HandleFunc("POST /v1/orgs/{id}/groups/{gid}/devices", s.groupActions)
+	mux.HandleFunc("DELETE /v1/orgs/{id}/groups/{gid}/devices/{device_id}", s.groupActions)
+	mux.HandleFunc("DELETE /v1/orgs/{id}/groups/{gid}", s.groupActions)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})

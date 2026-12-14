@@ -14,12 +14,14 @@ func newGroupTestMux(t *testing.T) (*server, http.Handler) {
 		path: t.TempDir() + "/db.json",
 		Orgs: map[string]*Org{}, Devices: map[string]*Device{},
 		Policies: map[string]*Policy{}, Groups: map[string]*Group{},
+		GroupPolicies: map[string]*Policy{}, DevicePolicies: map[string]*Policy{},
 	}
 	s := &server{db: db}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/orgs", s.createOrg)
 	mux.HandleFunc("POST /v1/devices", s.registerDevice)
 	mux.HandleFunc("POST /v1/devices/{id}/approve", s.deviceAction("approve"))
+	mux.HandleFunc("GET /v1/policies/effective", s.effectivePolicy)
 	mux.HandleFunc("PUT /v1/orgs/{id}/policy", s.updatePolicy)
 	mux.HandleFunc("PUT /v1/orgs/{id}/groups/{gid}/policy", s.scopePolicy("group"))
 	mux.HandleFunc("DELETE /v1/orgs/{id}/groups/{gid}/policy", s.scopePolicy("group"))

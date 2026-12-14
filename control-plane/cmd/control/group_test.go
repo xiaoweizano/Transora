@@ -80,7 +80,8 @@ func TestGroupLifecycle(t *testing.T) {
 	}
 
 	// 移除成员
-	if w := doJSON(t, mux, "DELETE", "/v1/orgs/"+orgID+"/groups/"+group.ID+"/devices/dev-b", adminToken, nil); w.Code != http.StatusOK {
+	w = doJSON(t, mux, "DELETE", "/v1/orgs/"+orgID+"/groups/"+group.ID+"/devices/dev-b", adminToken, nil)
+	if w.Code != http.StatusOK {
 		t.Errorf("移除成员应 200，得到 %d", w.Code)
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &group)

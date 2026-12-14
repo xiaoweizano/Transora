@@ -9,7 +9,7 @@ import (
 // 作用域策略合并测试：device > group > org；清除回退；多组确定性。
 
 func TestScopedPolicyMerge(t *testing.T) {
-	mux := newGroupTestMux(t)
+	_, mux := newGroupTestMux(t)
 	orgID, adminToken, _, deviceToken := setupOrgWithDevice(t, mux)
 	// 注册并审批第二台设备（加入组）
 	if w := doJSON(t, mux, "POST", "/v1/devices", adminToken, map[string]string{
@@ -115,7 +115,7 @@ func TestScopedPolicyMerge(t *testing.T) {
 }
 
 func TestScopedPolicyMultiGroupDeterministic(t *testing.T) {
-	mux := newGroupTestMux(t)
+	_, mux := newGroupTestMux(t)
 	orgID, adminToken, _, deviceToken := setupOrgWithDevice(t, mux)
 	// 两个组都含 dev-a，各有策略：生效者应为组 ID 字典序较小者
 	policyA := map[string]any{

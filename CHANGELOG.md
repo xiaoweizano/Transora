@@ -1,5 +1,13 @@
 # 变更日志
 
+## 策略来源展示（2026-12-14，commit e8f3458）
+
+- core `PolicyManager`：缓存格式升级为 `{policy, scope}`（向后兼容旧纯策略格式），
+  `refresh` 捕获控制面 `effective_scope`，新增 `last_scope()`
+- 桌面 `get_policy` / FFI `FfiPolicyInfo` / 桌面 UI / Android 设置页均展示生效来源
+  （组织级 / 分组级 / 设备级；未知时隐藏）
+- 测试：scope 持久化、旧缓存兼容、refresh 捕获（87 个测试全绿）
+
 ## 作用域策略合并（2026-12-14，commits 6233db1 → 7f3c1f2）
 
 - **org→group→device 三级覆盖**：`effectivePolicy` 按设计稿 §4 优先级合并，响应带

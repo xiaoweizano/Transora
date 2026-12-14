@@ -459,6 +459,34 @@ func queryInt(r *http.Request, key string, def, min, max int) int {
 	return n
 }
 
+// 设备视角：本设备所属分组（设备 token；不含组织内其他分组）。
+// GET /v1/groups/effective  Authorization: Bearer <device_token>
+func (s *server) effectiveGroups(w http.ResponseWriter, r *http.Request) {
+	token := r.Header.Get("Authorization")
+	if token == "" {
+		s.err(w, http.StatusUnauthorized, "device token required")
+		return
+	}
+	s.db.mu.Lock()
+	defer s.db.mu.Unlock()
+	dev, ok := s.db.deviceByToken(token)
+	if !ok || dev.Status != "approved" {
+		s.err(w, http.StatusForbidden, "device not approved")
+		return
+	}
+	type groupBrief struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	out := []groupBrief{}
+	for _, gid := range s.groupsOf(dev.ID) {
+		if g := s.db.Groups[gid]; g != nil {
+			out = append(out, groupBrief{ID: g.ID, Name: g.Name})
+		}
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
 // 设备上报审计事件（批量）。
 // POST /v1/audit  Authorization: Bearer <device_token>
 // body: {"events":[{actor_device,peer_device,direction,bytes,file_count,result,connection,occurred_at}]}
@@ -1098,6 +1126,7 @@ func main() {
 	mux.HandleFunc("POST /v1/devices/{id}/approve", s.deviceAction("approve"))
 	mux.HandleFunc("POST /v1/devices/{id}/revoke", s.deviceAction("revoke"))
 	mux.HandleFunc("GET /v1/policies/effective", s.effectivePolicy)
+	mux.HandleFunc("GET /v1/groups/effective", s.effectiveGroups)
 	mux.HandleFunc("PUT /v1/orgs/{id}/policy", s.updatePolicy)
 	mux.HandleFunc("PUT /v1/orgs/{id}/groups/{gid}/policy", s.scopePolicy("group"))
 	mux.HandleFunc("DELETE /v1/orgs/{id}/groups/{gid}/policy", s.scopePolicy("group"))

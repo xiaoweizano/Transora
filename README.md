@@ -48,7 +48,7 @@
 前置：Rust 1.85+、Node 22+；Windows 打包需 NSIS；Android 需 SDK/NDK（CI 已配置）。
 
 ```bash
-cd app && cargo test --workspace        # 78/78
+cd app && cargo test --workspace        # 87/87
 cd app/ui && npm install && npm run build
 npx @tauri-apps/cli build --bundles nsis
 cargo run -p transora-core --example bench --release -- 512   # 性能基准

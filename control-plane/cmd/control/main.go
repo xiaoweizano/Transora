@@ -374,8 +374,11 @@ func (s *server) groupsOf(deviceID string) []string {
 
 // 设备列表（管理员）
 // GET /v1/devices?org_id=
+// 设备列表（管理员；分页：?org_id=&limit=50&offset=0）。
+// GET /v1/devices
 func (s *server) listDevices(w http.ResponseWriter, r *http.Request) {
 	orgID := r.URL.Query().Get("org_id")
+	limit, offset := queryInt(r, "limit", 50, 1, 500), queryInt(r, "offset", 0, 0, 1<<30)
 	s.db.mu.Lock()
 	defer s.db.mu.Unlock()
 	org, ok := s.db.Orgs[orgID]
@@ -387,13 +390,44 @@ func (s *server) listDevices(w http.ResponseWriter, r *http.Request) {
 		s.err(w, http.StatusForbidden, "admin token invalid")
 		return
 	}
-	out := []*Device{}
+	all := []*Device{}
 	for _, d := range s.db.Devices {
 		if d.OrgID == orgID {
-			out = append(out, d)
+			all = append(all, d)
 		}
 	}
-	s.writeJSON(w, http.StatusOK, out)
+	// 确定性排序：按设备 ID
+	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+	total := len(all)
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"items": all[offset:end], "total": total, "limit": limit, "offset": offset,
+	})
+}
+
+// queryInt：解析整数查询参数（缺省/非法用默认值，并夹取到 [min, max]）。
+func queryInt(r *http.Request, key string, def, min, max int) int {
+	v := r.URL.Query().Get(key)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	if n < min {
+		return min
+	}
+	if n > max {
+		return max
+	}
+	return n
 }
 
 // 设备上报审计事件（批量）。

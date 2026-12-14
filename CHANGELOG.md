@@ -1,5 +1,14 @@
 # 变更日志
 
+## API Token 与分页（2026-12-14，commits bbb0675 → 00cbd1f）
+
+- **设备列表分页（bbb0675）**：`GET /v1/devices` 确定性排序（设备 ID）+ `limit/offset/total`，
+  参数夹取与非法回退
+- **API Token 生命周期（b359c30）**：`ph_` 前缀、仅存 SHA-256 哈希（明文只在创建响应出现一次）、
+  scope 白名单最小化（devices/policies/groups/audit/webhook 读写）、过期时间、撤销、LastUsed；
+  全部管理接口升级为「管理员 token 或带 scope 的 API token」双轨鉴权；
+  `POST/GET /v1/orgs/{id}/tokens`、`POST /v1/orgs/{id}/tokens/{tid}/revoke`
+
 ## 策略来源展示（2026-12-14，commit e8f3458）
 
 - core `PolicyManager`：缓存格式升级为 `{policy, scope}`（向后兼容旧纯策略格式），

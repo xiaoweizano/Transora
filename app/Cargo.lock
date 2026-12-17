@@ -6103,6 +6103,8 @@ dependencies = [
  "anyhow",
  "clap",
  "iroh",
+ "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

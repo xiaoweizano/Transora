@@ -10,6 +10,8 @@ name = "transora"
 path = "src/main.rs"
 
 [dependencies]
+reqwest.workspace = true
+rusqlite = { workspace = true }
 transora-core = { path = "../transora-core" }
 tokio.workspace = true
 clap.workspace = true

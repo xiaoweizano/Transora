@@ -73,6 +73,15 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// 保存控制面凭证（企业审计上报用；纳管后才实际生效）
+    Control {
+        /// 控制面地址（如 http://control.example.com:8800）
+        #[arg(long)]
+        url: String,
+        /// 设备 token（ph_ 前缀；注意会出现在 shell 历史，正式版改为交互输入）
+        #[arg(long)]
+        token: String,
+    },
     /// 接收会话：监听并处理传输请求（Ctrl-C 退出）
     Recv {
         /// 接收目录
@@ -110,6 +119,99 @@ fn main() -> Result<()> {
         .block_on(run(cli))
 }
 
+/// 写保护凭证文件：Unix 以 0600 创建；Windows 内容已由 DPAPI 保护。
+fn write_secret_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+}
+
+/// 企业审计上下文：纳管且凭证齐全时，传输完成记录最小元数据并后台批量上报。
+struct AuditCtx {
+    queue: std::sync::Arc<transora_core::audit::AuditQueue>,
+    actor: String,
+    base: Option<String>,
+    token: Option<String>,
+}
+
+impl AuditCtx {
+    /// 从数据目录加载策略纳管状态与控制面凭证（未纳管/未配置 → 不上报）。
+    fn load(data_dir: &std::path::Path, db: &rusqlite::Connection, actor: &str) -> Self {
+        let policy = transora_core::policy::PolicyManager::load_or_default(data_dir);
+        let (base, token) = if policy.is_managed() {
+            let url = db
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'control_url'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            let tk = std::fs::read(data_dir.join("control-token.bin"))
+                .ok()
+                .and_then(|b| transora_core::identity::unprotect_key_bytes(&b).ok())
+                .and_then(|raw| String::from_utf8(raw).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            (url, tk)
+        } else {
+            (None, None)
+        };
+        Self {
+            queue: std::sync::Arc::new(transora_core::audit::AuditQueue::new()),
+            actor: actor.to_string(),
+            base,
+            token,
+        }
+    }
+
+    /// 记录事件并后台上报（未配置控制面 → 不记录）。
+    fn record_flush(
+        &self,
+        peer: &str,
+        direction: &str,
+        bytes: u64,
+        file_count: u32,
+        result: &str,
+        connection: &str,
+    ) {
+        let (Some(base), Some(token)) = (self.base.clone(), self.token.clone()) else {
+            return;
+        };
+        let event = transora_core::audit::AuditEvent::new(
+            &self.actor,
+            peer,
+            direction,
+            bytes,
+            file_count,
+            result,
+            connection,
+        );
+        self.queue.record(event);
+        let queue = self.queue.clone();
+        tokio::spawn(async move {
+            if let Err(e) = queue.flush(&base, &token).await {
+                tracing::debug!(error_kind = "audit", "审计上报暂未成功（保留队列）: {e}");
+            }
+        });
+    }
+}
+
 async fn run(cli: Cli) -> Result<()> {
     std::fs::create_dir_all(&cli.data_dir)?;
     let identity = match DeviceIdentity::load_from_dir(&cli.data_dir)? {
@@ -122,8 +224,25 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let db_path = cli.data_dir.join("transora.db");
     let db = transora_core::store::open(&db_path)?;
+    let audit = std::sync::Arc::new(AuditCtx::load(
+        &cli.data_dir,
+        &db,
+        &identity.device_id().to_string(),
+    ));
 
     match cli.cmd {
+        Cmd::Control { url, token } => {
+            // 凭证仅本机保存：URL 入 settings，token 经 DPAPI/0600 保护文件存储
+            db.execute(
+                "INSERT INTO settings (key, value) VALUES ('control_url', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![url.trim()],
+            )?;
+            let (bytes, _) = transora_core::identity::protect_key_bytes(token.trim().as_bytes());
+            write_secret_file(&cli.data_dir.join("control-token.bin"), &bytes)?;
+            println!("控制面凭证已保存（设备纳管后用于策略刷新与审计上报）");
+            Ok(())
+        }
         Cmd::Identity => {
             if cli.json {
                 println!(
@@ -265,6 +384,9 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
 
+            // 审计用规模（task_files 随后被 move 进发送函数）
+            let audit_count = task_files.len() as u32;
+            let audit_bytes = total;
             let task_id = format!("cli-{}", now_ms());
             {
                 let records: Vec<transfers::FileRecord> = task_files
@@ -311,6 +433,14 @@ async fn run(cli: Cli) -> Result<()> {
                         None,
                         &outcome.connection,
                     );
+                    audit.record_flush(
+                        &to,
+                        "send",
+                        audit_bytes,
+                        audit_count,
+                        if outcome.verified { "ok" } else { "failed" },
+                        &outcome.connection,
+                    );
                     println!(
                         "结果: verified={} 连接={}",
                         outcome.verified, outcome.connection
@@ -318,6 +448,7 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Err(e) => {
                     let _ = transfers::finish_task(&db, &task_id, false, Some(&e), "unknown");
+                    audit.record_flush(&to, "send", audit_bytes, audit_count, "failed", "unknown");
                     return Err(anyhow!("发送失败: {e}"));
                 }
             }
@@ -358,6 +489,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let accept_dir = accept_dir.clone();
                 let auto = auto_accept.contains(&remote);
                 let db = db_path.clone();
+                let audit_for_task = audit.clone();
                 tokio::spawn(async move {
                     let remote_for_ctx = remote.clone();
                     let result = run_recv_v2(&conn, &accept_dir, move |ctx: IncomingContext| {
@@ -428,6 +560,15 @@ async fn run(cli: Cli) -> Result<()> {
                                     &outcome.connection,
                                 );
                             }
+                            // 企业审计：接收完成（纳管且凭证齐全时上报）
+                            audit_for_task.record_flush(
+                                &remote,
+                                "recv",
+                                outcome.files.iter().map(|f| f.size).sum(),
+                                outcome.files.len() as u32,
+                                if outcome.verified { "ok" } else { "failed" },
+                                &outcome.connection,
+                            );
                             println!("接收完成: verified={}", outcome.verified);
                         }
                         Err(e) => eprintln!("接收失败: {e}"),

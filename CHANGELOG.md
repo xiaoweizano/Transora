@@ -1,5 +1,11 @@
 # 变更日志
 
+## CLI 审计上报（2026-12-14，commit 32b2eb2）
+
+- 新 `control` 子命令：保存控制面凭证（URL 入 settings，token 经 DPAPI/Unix 0600 保护文件）
+- 发送/接收完成时记录最小元数据并批量上报（与桌面端同一 AuditQueue；纳管且凭证齐全才生效，
+  失败保留队列）；CLI 与桌面端审计能力对齐
+
 ## Android 分组同步与文档刷新（2026-12-14，commits cc83e7c → 34f7cb4）
 
 - **Android 分组同步**：FFI `FfiPolicyManager::sync_groups`/`group_names`（`refresh` 后自动同步，

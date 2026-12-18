@@ -1,5 +1,14 @@
 # 变更日志
 
+## WSL2 环境与跨 OS 实测（2026-12-18，commit 1ac66e9 起）
+
+- **CI**：Linux test job 上传 `transora-cli-linux` 二进制产物（供跨端实测与分发）
+- **WSL2 Ubuntu 24.04 环境**：Go 1.25（控制面 `go vet`+`go test` **本地跑通**，此前仅 CI）、
+  Rust stable 安装完成；gcc 因代理下载过慢待补（Linux cargo test 后续）
+- **Windows↔Linux 跨 OS 互传实测通过**：Windows CLI ⇄ WSL2（CI 产物二进制）双向 16 MiB，
+  协议 v2、`lan_direct`、SHA-256 双向一致、白名单自动接收（验收清单"三平台两两组合"的
+  Windows↔Linux 组合，CLI 层）
+
 ## CLI 审计上报（2026-12-14，commit 32b2eb2）
 
 - 新 `control` 子命令：保存控制面凭证（URL 入 settings，token 经 DPAPI/Unix 0600 保护文件）

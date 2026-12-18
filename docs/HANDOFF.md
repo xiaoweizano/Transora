@@ -46,6 +46,14 @@ CI 产物：`browser-wasm-pkg`（部署到 `app/browser/pkg/`）、`uniffi-kotli
 按 `docs/testing-manual.md` 执行（约 40 分钟），结果回填
 `docs/reports/06_V1_ACCEPTANCE_CHECKLIST.md`，届时可正式标记 V1.0 里程碑完成。
 
+已减轻：**Windows↔Linux 组合已在 WSL2 上完成 CLI 层双向实测**（2026-12-18）；
+GUI 桌面端互传/配对人工/休眠唤醒仍待双机。
+
+补充（WSL 环境，2026-12-18 建立）：WSL2 Ubuntu 24.04 内已装 Go 1.25（`~/sdk/go`，控制面测试本地跑通）、
+Rust stable；apt 代理下载过慢尚未装 gcc（Linux 侧 cargo test 待补，或等网络条件）；
+Linux CLI 二进制直接从 CI artifact `transora-cli-linux` 获取。阿里云镜像对 WSL 直连可达（无需代理），
+GitHub/Go/Rust 分发需代理 `192.168.137.2:7890`。
+
 ## 4. 发布决策（用户/公司）
 
 按 `docs/adr/0005-signing-and-updates.md` + `docs/release-process.md`：

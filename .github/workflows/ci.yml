@@ -71,6 +71,13 @@ jobs:
       - name: 构建（release）
         run: cargo build --workspace --release
 
+      - name: 上传 CLI 二进制（Linux；供跨端实测与分发）
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: transora-cli-linux
+          path: app/target/release/transora
+
   wasm-browser-spike:
     # Spike B（V1.1 浏览器路线）：iroh wasm 构建验证。
     # 本机被企业 DLP 阻塞（clang 读取源文件被替换为加密视图），

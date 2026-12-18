@@ -1,5 +1,15 @@
 # 变更日志
 
+## Android 审计上报（2026-12-18，commit 9b8773c）
+
+- **FFI**：`transfer-done` 事件补全审计字段（peer/bytes/file_count/connection）；
+  `FfiPolicyManager` 增加 `configure_audit`（凭证配置）与 `record_transfer`
+  （纳管时记录最小元数据并后台 flush，独立 runtime 不阻塞 UI）
+- **Android**：设置页新增「控制面地址 + 设备 token + 拉取企业策略」；凭证持久化于应用沙箱
+  SharedPreferences（正式版改 Keystore）；启动时自动配置审计；传输完成事件自动上报
+- **本地验证**：WSL 内 `cargo check` FFI 通过（**首次本地验证 FFI 编译**，此前仅 CI）；
+  CI android-build（Kotlin 编译 + APK）通过
+
 ## WSL2 环境与跨 OS 实测（2026-12-18，commit 1ac66e9 起）
 
 - **CI**：Linux test job 上传 `transora-cli-linux` 与 `transora-app-linux` 二进制产物；

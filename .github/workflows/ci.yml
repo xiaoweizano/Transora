@@ -71,6 +71,9 @@ jobs:
       - name: 构建（release）
         run: cargo build --workspace --release
 
+      - name: 同机传输冒烟（CLI，三平台）
+        run: bash ../scripts/ci/smoke.sh
+
       - name: 上传 CLI 二进制（Linux；供跨端实测与分发）
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7

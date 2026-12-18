@@ -367,6 +367,11 @@ impl TransoraCore {
             .lock()
             .unwrap()
             .insert(task_id.clone(), paths.clone());
+        let audit_count = files.len() as u32;
+        let audit_bytes: u64 = files
+            .iter()
+            .map(|(p, _)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
         let inner_ev = inner.clone();
         let result = connectivity::transfer::run_send_v2(&conn, &task_id, files, move |p| {
             inner_ev.emit(
@@ -397,6 +402,10 @@ impl TransoraCore {
                         "task_id": outcome.task_id,
                         "direction": "send",
                         "ok": outcome.verified,
+                        "peer": device_id,
+                        "bytes": audit_bytes,
+                        "file_count": audit_count,
+                        "connection": outcome.connection,
                     }),
                 );
                 Ok(FfiTaskOutcome {
@@ -417,6 +426,10 @@ impl TransoraCore {
                         "task_id": task_id,
                         "direction": "send",
                         "ok": false,
+                        "peer": device_id,
+                        "bytes": audit_bytes,
+                        "file_count": audit_count,
+                        "connection": "unknown",
                     }),
                 );
                 Err(FfiError::from(e))
@@ -702,6 +715,10 @@ async fn handle_transfer(inner: Arc<Inner>, conn: iroh::endpoint::Connection, v2
                     "direction": "recv",
                     "ok": true,
                     "received_paths": received,
+                    "peer": remote,
+                    "bytes": outcome.files.iter().map(|f| f.size).sum::<u64>(),
+                    "file_count": outcome.files.len() as u32,
+                    "connection": outcome.connection,
                 }),
             );
         }
@@ -782,6 +799,12 @@ pub struct FfiPolicyManager {
     manager: transora_core::policy::PolicyManager,
     /// 设备所属分组（控制面同步；解锁后访问）。
     groups: Mutex<Vec<(String, String)>>,
+    /// 企业审计（V2.0）：纳管状态下的最小元数据事件队列。
+    audit: Arc<transora_core::audit::AuditQueue>,
+    /// 审计上报凭证（base, token）；未配置则不上报。
+    audit_creds: Mutex<Option<(String, String)>>,
+    /// 独立的 tokio runtime（后台 flush 用；Android 侧无需管理）。
+    runtime: tokio::runtime::Runtime,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -793,9 +816,18 @@ impl FfiPolicyManager {
         std::fs::create_dir_all(&dir).map_err(|e| FfiError::Identity {
             reason: format!("无法创建数据目录: {e}"),
         })?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| FfiError::Identity {
+                reason: format!("运行时创建失败: {e}"),
+            })?;
         Ok(Arc::new(FfiPolicyManager {
             manager: transora_core::policy::PolicyManager::load_or_default(&dir),
             groups: Mutex::new(Vec::new()),
+            audit: Arc::new(transora_core::audit::AuditQueue::new()),
+            audit_creds: Mutex::new(None),
+            runtime,
         }))
     }
 
@@ -870,6 +902,53 @@ impl FfiPolicyManager {
             .iter()
             .map(|(_, name)| name.clone())
             .collect()
+    }
+
+    /// 配置审计上报凭证（Android 侧启动时用持久化值调用；未配置则不记事件）。
+    pub fn configure_audit(&self, base_url: String, device_token: String) {
+        let base = base_url.trim().to_string();
+        let token = device_token.trim().to_string();
+        if base.is_empty() || token.is_empty() {
+            *self.audit_creds.lock().unwrap() = None;
+            return;
+        }
+        *self.audit_creds.lock().unwrap() = Some((base, token));
+    }
+
+    /// 记录一次传输完成事件并后台上报（纳管且已配置凭证才生效；失败保留队列）。
+    pub fn record_transfer(
+        &self,
+        peer: String,
+        direction: String,
+        bytes: u64,
+        file_count: u32,
+        result: String,
+        connection: String,
+    ) {
+        if !self.manager.is_managed() {
+            return;
+        }
+        let Some((base, token)) = self.audit_creds.lock().unwrap().clone() else {
+            return;
+        };
+        // 服务端以设备 token 的归属覆盖 actor 字段（见 control-plane reportAudit），
+        // 客户端这里的 actor 仅作占位。
+        let event = transora_core::audit::AuditEvent::new(
+            "android",
+            &peer,
+            &direction,
+            bytes,
+            file_count,
+            &result,
+            &connection,
+        );
+        self.audit.record(event);
+        let audit = self.audit.clone();
+        self.runtime.spawn(async move {
+            if let Err(e) = audit.flush(&base, &token).await {
+                tracing::debug!(error_kind = "audit", "审计上报暂未成功（保留队列）: {e}");
+            }
+        });
     }
 
     /// 本地强制校验：返回被拒绝的原因，空字符串表示允许（未纳管时恒为空）。

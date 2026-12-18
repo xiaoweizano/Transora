@@ -61,6 +61,8 @@ data class AppUiState(
     val policySummary: String = "",
     /** 所属分组（控制面同步；空 = 未同步/未分组） */
     val policyGroups: List<String> = emptyList(),
+    /** 已保存的控制面地址（UI 回填） */
+    val controlUrl: String = "",
 )
 
 /**
@@ -86,6 +88,12 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
             val dataDir = File(app.filesDir, "transora").apply { mkdirs() }
             // 企业策略先于网络启动：缓存中禁用 Relay 时不带着违规 relay 启动
             policy = runCatching { FfiPolicyManager(dataDir.absolutePath) }.getOrNull()
+            // 企业审计（V2.0）：已存凭证则启动即配置（未纳管时 FFI 内部忽略）
+            val savedBase = prefs.getString("control_url", "").orEmpty()
+            val savedToken = prefs.getString("control_token", "").orEmpty()
+            if (savedBase.isNotBlank() && savedToken.isNotBlank()) {
+                policy?.configureAudit(savedBase, savedToken)
+            }
             val relay = prefs.getString("relay_url", "").orEmpty().ifBlank { null }
             val effectiveRelay = relay?.takeIf { policy?.checkRelay(it).isNullOrEmpty() }
             refreshPolicyState()
@@ -95,6 +103,7 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
             _ui.value = _ui.value.copy(
                 identity = core?.identity(),
                 relayUrl = effectiveRelay ?: relay ?: "",
+                controlUrl = savedBase,
             )
             eventLoop()
         }
@@ -160,6 +169,17 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     if (saved > 0) "，已保存 $saved 个文件到下载/Transora" else ""
                 } else ""
+                // 企业审计（V2.0）：传输完成记录最小元数据并后台上报（纳管时才生效）
+                runCatching {
+                    policy?.recordTransfer(
+                        peer = ev.optString("peer"),
+                        direction = ev.optString("direction"),
+                        bytes = ev.optLong("bytes").toULong(),
+                        fileCount = ev.optInt("file_count").toUInt(),
+                        result = if (ok) "ok" else "failed",
+                        connection = ev.optString("connection").ifBlank { "unknown" },
+                    )
+                }
                 _ui.value = _ui.value.copy(
                     progress = null,
                     toast = if (ok) "传输完成，完整性校验通过$receivedNote" else "传输失败",
@@ -357,8 +377,13 @@ class TransoraViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshPolicyFromServer(baseUrl: String, deviceToken: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val pm = policy ?: return@launch
-            runCatching { pm.refresh(baseUrl.trim(), deviceToken.trim()) }
+            val base = baseUrl.trim()
+            val token = deviceToken.trim()
+            runCatching { pm.refresh(base, token) }
                 .onSuccess {
+                    // 凭证持久化（应用沙箱 SharedPreferences；正式版改用 Keystore 加密）
+                    prefs.edit().putString("control_url", base).putString("control_token", token).apply()
+                    pm.configureAudit(base, token)
                     refreshPolicyState()
                     _ui.value = _ui.value.copy(toast = "企业策略已更新")
                 }

@@ -73,6 +73,8 @@ fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
     var pairDeviceId by remember { mutableStateOf("") }
     var pairCode by remember { mutableStateOf("") }
     var relayInput by remember { mutableStateOf(ui.relayUrl) }
+    var controlUrlInput by remember { mutableStateOf(ui.controlUrl) }
+    var controlTokenInput by remember { mutableStateOf("") }
 
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -229,6 +231,28 @@ fun TransoraApp(viewModel: TransoraViewModel = viewModel()) {
             } else {
                 Text("企业策略：未纳管（不受企业策略限制）", style = MaterialTheme.typography.bodySmall)
             }
+            // 企业控制面配置（V2.0）：地址 + 设备 token → 拉取策略并启用审计上报
+            OutlinedTextField(
+                value = controlUrlInput,
+                onValueChange = { controlUrlInput = it },
+                label = { Text("控制面地址（可选，如 http://control.example.com:8800）") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = controlTokenInput,
+                onValueChange = { controlTokenInput = it },
+                label = { Text("设备 token（用后保存到本机，用于策略刷新与审计）") },
+                singleLine = true,
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            TextButton(onClick = {
+                if (controlUrlInput.isNotBlank() && controlTokenInput.isNotBlank()) {
+                    viewModel.refreshPolicyFromServer(controlUrlInput, controlTokenInput)
+                    controlTokenInput = ""
+                }
+            }) { Text("拉取企业策略") }
         }
     }
 

@@ -88,6 +88,13 @@ jobs:
           fi
           echo gui-smoke-ok
 
+      - name: 上传桌面壳二进制（Linux；供 WSLg 实机 GUI 运行）
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: transora-app-linux
+          path: app/target/release/transora-app
+
       - name: 上传 CLI 二进制（Linux；供跨端实测与分发）
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7

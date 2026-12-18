@@ -50,9 +50,11 @@ CI 产物：`browser-wasm-pkg`（部署到 `app/browser/pkg/`）、`uniffi-kotli
 GUI 桌面端互传/配对人工/休眠唤醒仍待双机。
 
 补充（WSL 环境，2026-12-18 建立）：WSL2 Ubuntu 24.04 内已装 Go 1.25（`~/sdk/go`，控制面测试本地跑通）、
-Rust stable；apt 代理下载过慢尚未装 gcc（Linux 侧 cargo test 待补，或等网络条件）；
-Linux CLI 二进制直接从 CI artifact `transora-cli-linux` 获取。阿里云镜像对 WSL 直连可达（无需代理），
-GitHub/Go/Rust 分发需代理 `192.168.137.2:7890`。
+Rust stable、gcc 13 与 WebKitGTK 运行时（root + 阿里云直连安装；注意 WSL 内 `sudo` 需密码，
+用 `wsl -u root` 执行安装）。**Linux 侧 core+cli 测试 86/86 本地通过**（复用 Windows cargo 缓存离线构建；
+Linux 专属依赖用 `cargo fetch --target x86_64-unknown-linux-gnu` 在 Windows 侧补齐）。
+Linux 桌面壳二进制（CI artifact）已在 WSLg 实际启动运行；Linux CLI 二进制从 CI artifact `transora-cli-linux` 获取。
+GitHub/Go/Rust 分发需代理 `192.168.137.2:7890`；阿里云镜像对 WSL 直连可达（无需代理）。
 
 ## 4. 发布决策（用户/公司）
 

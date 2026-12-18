@@ -2,11 +2,12 @@
 
 ## WSL2 环境与跨 OS 实测（2026-12-18，commit 1ac66e9 起）
 
-- **CI**：Linux test job 上传 `transora-cli-linux` 二进制产物（供跨端实测与分发）
-- **WSL2 Ubuntu 24.04 环境**：Go 1.25（控制面 `go vet`+`go test` **本地跑通**，此前仅 CI）、
-  Rust stable 安装完成；gcc 因代理下载过慢待补（Linux cargo test 后续）
-- **三平台同机传输冒烟（CI，a49c603）**：win/mac/linux runner 各起接收端收发 8 MiB 并逐字节比对
-  （macOS 在无实体机条件下由 Darwin 二进制真实收发验证）；macOS 跨机组合记为已知限制
+- **CI**：Linux test job 上传 `transora-cli-linux` 与 `transora-app-linux` 二进制产物；
+  三平台同机传输冒烟（`scripts/ci/smoke.sh`）；Linux GUI 启动冒烟（xvfb）
+- **托盘降级**：托盘创建失败（无桌面/AppIndicator 环境）不再阻断应用启动
+- **WSL2 Ubuntu 24.04 环境**：Go 1.25、Rust stable、gcc 13、WebKitGTK 运行时（root+阿里云直连）；
+  控制面 `go vet`+`go test` 本地跑通；**Linux 侧 core+cli 测试 86/86 本地通过**（Windows cargo 缓存离线复用 +
+  `cargo fetch --target` 补 Linux 专属依赖）；Linux 桌面壳在 WSLg 真实启动运行
 - **Windows↔Linux 跨 OS 互传实测通过**：Windows CLI ⇄ WSL2（CI 产物二进制）双向 16 MiB，
   协议 v2、`lan_direct`、SHA-256 双向一致、白名单自动接收（验收清单"三平台两两组合"的
   Windows↔Linux 组合，CLI 层）

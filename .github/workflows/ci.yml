@@ -74,6 +74,20 @@ jobs:
       - name: 同机传输冒烟（CLI，三平台）
         run: bash ../scripts/ci/smoke.sh
 
+      - name: GUI 启动冒烟（Linux，xvfb；桌面壳初始化）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y xvfb dbus-x11
+          export TRANSORA_DATA_DIR="$(mktemp -d)"
+          set +e
+          dbus-run-session -- xvfb-run -a bash -c 'timeout 15 ./target/release/transora-app' > gui-smoke.log 2>&1
+          code=$?
+          set -e
+          if [ "$code" -ne 124 ]; then
+            echo "GUI 提前退出 (exit=$code)，日志："; tail -40 gui-smoke.log; exit 1
+          fi
+          echo gui-smoke-ok
+
       - name: 上传 CLI 二进制（Linux；供跨端实测与分发）
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7

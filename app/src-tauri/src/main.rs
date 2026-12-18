@@ -245,7 +245,9 @@ pub mod app_lib {
                 let _ = allow_list; // 会话准入列表（自动接收策略 V1.0 暂未启用，弹出确认）
 
                 // 托盘：显示主窗口 / 退出（退出行为明确，不隐式杀进程）
-                {
+                // 托盘创建失败（如 Linux 无 AppIndicator/桌面会话）不应阻止应用启动——
+                // 降级为无托盘运行，关闭窗口行为仍按 close_to_tray 设置处理。
+                let tray_result: tauri::Result<()> = (|| {
                     use tauri::menu::{Menu, MenuItem};
                     use tauri::tray::TrayIconBuilder;
                     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
@@ -269,6 +271,10 @@ pub mod app_lib {
                         tray = tray.icon(icon.clone());
                     }
                     tray.build(app)?;
+                    Ok(())
+                })();
+                if let Err(e) = tray_result {
+                    tracing::warn!(error_kind = "tray", "系统托盘不可用，降级为无托盘运行: {e}");
                 }
 
                 let port = local_quic_port(manager.endpoint());
